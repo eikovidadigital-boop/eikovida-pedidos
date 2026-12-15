@@ -384,7 +384,7 @@ const ADMIN_USER="adm01eiko";
 // a senha do administrador NÃO fica no código: é conferida na nuvem (config/admHash) — ver "SENHA DO ADMINISTRADOR"
 const ABAS=[["convites","Instalar p/ Vendedor"],["catalogoCfg","Editar Catálogo"],["representadas","Representadas"],["pix","Pix / Financeiro"],["catprod","Categorias de Produto"],["home","Início"],["novo","Novo Pedido"],["central","Central de Pedidos"],["relatorios","Relatórios"],["cobrancas","Cobranças"],["clientes","Clientes"],["produtos","Produtos"],["tabelas","Tabelas de Preço"],["transportadoras","Transportadoras"],["fornecedores","Fornecedores"],["agenda","Agenda / CRM"],["equipe","Minha Equipe"],["empresa","Minha Empresa"],["importacoes","Importações"],["sync","Sincronização"],["catalogo","Catálogo Online"]];
 const ABAS_PADRAO=["home","novo","central","clientes","produtos","agenda","sync"];
-function podeVer(v){if(v==="pix"||v==="comissoes"||v==="promocoes")return ehAdmin;return ehAdmin||!permissoes||permissoes.includes(v);}
+function podeVer(v){if(v==="pix"||v==="comissoes"||v==="promocoes"||v==="fiscal")return ehAdmin;return ehAdmin||!permissoes||permissoes.includes(v);}
 function podeEditarPed(o){
   if(!o)return false;
   if(ehAdmin)return true;                       // admin sempre pode
@@ -823,6 +823,7 @@ const MENU=[
   ["📊","Relatórios","relatorios"],
   ["💰","Cobranças","cobrancas"],
   ["📱","Pix / Financeiro","pix"],
+  ["🧾","Nota Fiscal (NF-e)","fiscal"],
   ["__s","CADASTROS"],
   ["👥","Clientes","clientes"],
   ["📦","Produtos","produtos"],
@@ -3040,6 +3041,7 @@ function render(){
   else if(viewAtual==="fornecedores")c.innerHTML=viewFornecedores();
   else if(viewAtual==="empresa")c.innerHTML=viewEmpresa();
   else if(viewAtual==="pix")c.innerHTML=viewPix();
+  else if(viewAtual==="fiscal")c.innerHTML=(typeof viewFiscal==="function"?viewFiscal():"");
   else if(viewAtual==="comissoes")c.innerHTML=viewComissoes();
   else if(viewAtual==="promocoes")c.innerHTML=viewPromocoes();
   else if(viewAtual==="equipe")c.innerHTML=viewEquipe();
@@ -3701,6 +3703,7 @@ function htmlListaCentral(){
         <div class="pcrow2"><span>${o.dataFaturamento?"Faturamento: "+dataBr(o.dataFaturamento):(o.cidade?esc(o.cidade):"")}</span><span style="color:${corSit};font-weight:800">${est.icone} ${esc(sit)}</span></div>
         <div class="pcrow2"><span>${o.cond?esc(o.cond):""}</span><span></span></div>
         <div class="pcrow2"><span>Vendedor: ${esc(o.vendedor||"")}</span><span style="color:#999">${esc(o.representada||"EIKO VIDA")}</span></div>
+        ${typeof seloNFe==="function"?seloNFe(o):""}
         ${blocoOleo(o)}
       </div>${o._pendente?'':det}</div>`;
   }).join("");
@@ -4264,6 +4267,7 @@ function menuPedido(id){
     ehAdmin?["📦","Marcar como Recebido (avisa o cliente)",`marcarRecebidoPedido('${id}')`]:null,
     ehAdmin?["💚","Marcar como Pago",`mudarSituacao('${id}','Pago')`]:null,
     ehAdmin?["💛","Marcar como Faturado",`mudarSituacao('${id}','Faturado')`]:null,
+    (ehAdmin&&typeof abrirNFe==="function")?["🧾",rotuloMenuNFe(o),`abrirNFe('${id}')`]:null,
     ehAdmin?["🟠","Voltar para Pendente",`mudarSituacao('${id}','Pendente')`]:null,
     ["📄","Cópia do pedido",`gerarPDF('${id}')`],
     ["📎","Cópia do pedido (WhatsApp)",`enviarPDFwhats('${id}')`],
@@ -5354,5 +5358,6 @@ if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.se
 
 tentarLogo();
 </script>
+<script src="nfe.js?v=1"></script>
 </body>
 </html>
