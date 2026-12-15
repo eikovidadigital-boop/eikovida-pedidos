@@ -1,0 +1,13 @@
+{
+  "name": "eikovida-fiscal",
+  "private": true,
+  "type": "module",
+  "description": "Servidor fiscal proprio da Eiko Vida (NF-e direto na SEFAZ)",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node teste/rodar.mjs" },
+  "dependencies": {
+    "@netlify/blobs": "^11.1.13",
+    "fflate": "^0.8.2",
+    "node-forge": "^1.4.0"
+  }
+}

@@ -1,0 +1,132 @@
+// Teste local do emissor (nao roda no Netlify).
+// Uso: node teste/rodar.mjs <pasta com ca.pem, srv.pem, srv.key, teste.pfx> <pasta dos XSD>
+// Sobe uma SEFAZ falsa com TLS mutuo e passa pelo ciclo: certificado, emitente,
+// numeracao, emissao (com numero ja usado no Bling), consulta, carta de correcao,
+// cancelamento, inutilizacao e ZIP do mes. Grava os XML gerados para conferencia.
+import https from "node:https";
+import fs from "node:fs";
+import path from "node:path";
+import { armazemMemoria } from "../lib/armazem.mjs";
+import { criarServico } from "../lib/servico.mjs";
+import { tag } from "../lib/xml.mjs";
+
+const [dirCert, saida = "/tmp/saida-fiscal"] = process.argv.slice(2);
+fs.mkdirSync(saida, { recursive: true });
+const ler = (f) => fs.readFileSync(path.join(dirCert, f));
+const recebidos = [];
+let numeroBling = null; // simula numero ja usado por outro sistema
+
+const autorizadas = new Map();
+const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: ler("ca.pem"), requestCert: true, rejectUnauthorized: true }, (req, res) => {
+  let b = "";
+  req.on("data", (c) => (b += c));
+  req.on("end", () => {
+    const servico = req.url.split("/").pop();
+    const cliente = req.socket.getPeerCertificate();
+    recebidos.push({ servico, corpo: b, cn: cliente && cliente.subject && cliente.subject.CN, action: req.headers["content-type"] });
+    const env = (x) => '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><nfeResultMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/X">' + x + "</nfeResultMsg></soap:Body></soap:Envelope>";
+    let r = "";
+    if (servico === "aut") {
+      const chave = /Id="NFe(\d{44})"/.exec(b)[1];
+      const nNF = Number(tag(b, "nNF"));
+      fs.writeFileSync(path.join(saida, "enviada-" + nNF + ".xml"), b.replace(/^[\s\S]*?<enviNFe/, "<enviNFe").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
+      const cStat = nNF === numeroBling ? "539" : "100";
+      const xM = cStat === "100" ? "Autorizado o uso da NF-e" : "Rejeicao: Duplicidade de NF-e com diferenca na Chave de Acesso";
+      if (cStat === "100") autorizadas.set(chave, "135" + String(Date.now()).slice(-12));
+      r = '<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>T</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>25</cUF><dhRecbto>2026-12-15T20:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>T</verAplic><chNFe>' + chave + "</chNFe><dhRecbto>2026-12-15T20:00:01-03:00</dhRecbto>" + (cStat === "100" ? "<nProt>" + autorizadas.get(chave) + "</nProt><digVal>AAAAAAAAAAAAAAAAAAAAAAAAAAA=</digVal>" : "") + "<cStat>" + cStat + "</cStat><xMotivo>" + xM + "</xMotivo></infProt></protNFe></retEnviNFe>";
+    } else if (servico === "cons") {
+      const chave = tag(b, "chNFe");
+      r = autorizadas.has(chave)
+        ? '<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><cStat>100</cStat><xMotivo>Autorizado</xMotivo><cUF>25</cUF><chNFe>' + chave + '</chNFe><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><chNFe>' + chave + "</chNFe><dhRecbto>2026-12-15T20:00:01-03:00</dhRecbto><nProt>" + autorizadas.get(chave) + "</nProt><cStat>100</cStat><xMotivo>Autorizado o uso da NF-e</xMotivo></infProt></protNFe></retConsSitNFe>"
+        : '<retConsSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><cStat>217</cStat><xMotivo>Rejeicao: NF-e nao consta na base de dados da SEFAZ</xMotivo></retConsSitNFe>';
+    } else if (servico === "evt") {
+      fs.writeFileSync(path.join(saida, "evento-" + tag(b, "tpEvento") + "-" + tag(b, "nSeqEvento") + ".xml"), b.replace(/^[\s\S]*?<envEvento/, "<envEvento").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
+      r = '<retEnvEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00"><idLote>1</idLote><tpAmb>2</tpAmb><verAplic>T</verAplic><cOrgao>25</cOrgao><cStat>128</cStat><xMotivo>Lote de Evento Processado</xMotivo><retEvento versao="1.00"><infEvento><tpAmb>2</tpAmb><verAplic>T</verAplic><cOrgao>25</cOrgao><cStat>135</cStat><xMotivo>Evento registrado e vinculado a NF-e</xMotivo><chNFe>' + tag(b, "chNFe") + "</chNFe><tpEvento>" + tag(b, "tpEvento") + "</tpEvento><nSeqEvento>" + tag(b, "nSeqEvento") + "</nSeqEvento><dhRegEvento>2026-12-15T20:01:00-03:00</dhRegEvento><nProt>9" + String(Date.now()).slice(-14) + "</nProt></infEvento></retEvento></retEnvEvento>";
+    } else if (servico === "inut") {
+      fs.writeFileSync(path.join(saida, "inutilizacao.xml"), b.replace(/^[\s\S]*?<inutNFe/, "<inutNFe").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
+      r = '<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>2</tpAmb><verAplic>T</verAplic><cStat>102</cStat><xMotivo>Inutilizacao de numero homologado</xMotivo><cUF>25</cUF><nProt>325000000000001</nProt></infInut></retInutNFe>';
+    } else if (servico === "stat") {
+      r = '<retConsStatServ xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><cStat>107</cStat><xMotivo>Servico em Operacao</xMotivo></retConsStatServ>';
+    }
+    res.writeHead(200, { "content-type": "application/soap+xml" });
+    res.end(env(r));
+  });
+});
+
+const ok = (cond, msg) => { if (!cond) { console.error("FALHOU:", msg); process.exitCode = 1; } else console.log("ok -", msg); };
+
+srv.listen(0, async () => {
+  const porta = srv.address().port;
+  const arm = armazemMemoria();
+  const env = { NFE_CHAVE: "senha-da-area-fiscal-123", NFE_AMBIENTE: "homologacao" };
+  const svc = criarServico({ arm, env, sefazBase: "https://localhost:" + porta, caExtra: [fs.readFileSync(path.join(dirCert, "ca.pem"), "utf8")] });
+  try {
+    // certificado
+    let erro = "";
+    try { await svc.salvarCertificado({ pfxBase64: ler("teste.pfx").toString("base64"), senha: "errada" }); } catch (e) { erro = e.message; }
+    ok(/senha errada/.test(erro), "recusa senha errada do certificado");
+    const c = await svc.salvarCertificado({ pfxBase64: ler(process.env.PFX || "teste.pfx").toString("base64"), senha: "senha123" });
+    ok(c.cnpj === "12345678000195", "le o CNPJ do certificado: " + c.cnpj);
+    const cofre = await arm.getJSON("cofre/certificado");
+    ok(cofre && cofre.dados && !JSON.stringify(cofre).includes("senha123"), "certificado guardado cifrado (senha nao aparece)");
+
+    // emitente
+    erro = "";
+    try { await svc.salvarEmitente({ cnpj: "99999999000191", razao: "X", ie: "1", logradouro: "R", bairro: "B", cMun: "2507507", xMun: "Joao Pessoa", uf: "PB", cep: "58000000" }); } catch (e) { erro = e.message; }
+    ok(/diferente do certificado/.test(erro), "recusa emitente com CNPJ diferente do certificado");
+    await svc.salvarEmitente({ cnpj: "12345678000195", razao: "EIKO VIDA TESTE LTDA", fantasia: "EIKO VIDA", ie: "16.123.456-7", crt: "1", logradouro: "Rua das Flores", numero: "100", bairro: "Centro", cMun: "2507507", xMun: "João Pessoa", uf: "PB", cep: "58010-000", fone: "83999990000" });
+
+    // numeracao: proximo 1050, e o 1050 ja foi usado no Bling
+    await svc.salvarNumeracao({ ambiente: "homologacao", serie: 1, proximo: 1050 });
+    numeroBling = 1050;
+    const nota = JSON.parse(fs.readFileSync(new URL("./nota-exemplo.json", import.meta.url), "utf8"));
+    const r1 = await svc.emitir({ ref: "ped-Nabc-1", nota });
+    ok(r1.status === "autorizado", "nota autorizada: " + r1.status + " " + (r1.xMotivo || ""));
+    ok(r1.numero === 1051 && r1.pulados.length === 1 && r1.pulados[0].numero === 1050, "pulou o numero 1050 ja usado no Bling e saiu com 1051");
+    ok(r1.chave.length === 44 && r1.chave.slice(25, 34) === "000001051", "chave de acesso com o numero certo");
+    ok(recebidos.every((x) => x.cn === "EIKO VIDA TESTE LTDA:12345678000195"), "SEFAZ recebeu o certificado da empresa na conexao (TLS mutuo)");
+    ok(/action="http:\/\/www.portalfiscal.inf.br\/nfe\/wsdl\/NFeAutorizacao4\/nfeAutorizacaoLote"/.test(recebidos[0].action), "SOAP 1.2 com action correta");
+    const r1b = await svc.emitir({ ref: "ped-Nabc-1", nota });
+    ok(r1b.numero === 1051 && recebidos.filter((x) => x.servico === "aut").length === 2, "reenviar o mesmo pedido nao gera outra nota");
+    const proc = (await svc.arquivo({ ref: r1.ref, tipo: "xml" })).xml;
+    fs.writeFileSync(path.join(saida, "nfeProc.xml"), proc);
+    ok(/<nfeProc[^>]*><NFe[\s\S]*<\/NFe><protNFe/.test(proc), "XML autorizado (nfeProc) guardado");
+
+    // numero nao pode voltar
+    erro = "";
+    try { await svc.salvarNumeracao({ ambiente: "homologacao", serie: 1, proximo: 1051 }); } catch (e) { erro = e.message; }
+    ok(/já foi usado/.test(erro), "numeracao nao deixa voltar para numero ja usado");
+
+    // carta de correcao e cancelamento
+    const cc = await svc.cce({ ref: r1.ref, correcao: "Endereco de entrega: Rua das Palmeiras, 200, fundos" });
+    ok(cc.cce.length === 1, "carta de correcao registrada");
+    const cn = await svc.cancelar({ ref: r1.ref, justificativa: "Pedido cancelado pelo cliente antes da saida" });
+    ok(cn.status === "cancelado", "cancelamento registrado");
+
+    // queda de conexao durante o envio: fica incerto e a consulta resolve
+    const svcFora = criarServico({ arm, env, sefazBase: "https://localhost:1", caExtra: [] });
+    const r2 = await svcFora.emitir({ ref: "ped-Nxyz-1", nota });
+    ok(r2.status === "incerto" && r2.numero === 1052, "sem SEFAZ: nota fica 'incerto' com numero reservado");
+    const r2b = await svc.consultar({ ref: r2.ref });
+    ok(r2b.status === "rejeitada", "consulta: SEFAZ nao recebeu -> pode emitir de novo");
+    const r2c = await svc.emitir({ ref: "ped-Nxyz-1", nota });
+    ok(r2c.status === "autorizado" && r2c.numero === 1052 && r2c.chave === r2.chave, "reemissao usa o mesmo numero e a mesma chave");
+
+    // inutilizacao
+    erro = "";
+    try { await svc.inutilizar({ serie: 1, ini: 1051, fim: 1051, justificativa: "Numero pulado por falha no sistema" }); } catch (e) { erro = e.message; }
+    ok(/não pode inutilizar/.test(erro), "nao inutiliza numero que tem nota");
+    const inu = await svc.inutilizar({ serie: 1, ini: 1060, fim: 1062, justificativa: "Numeros pulados por falha no sistema" });
+    ok(inu.cStat === "102", "inutilizacao homologada");
+
+    const st = await svc.status({ sefaz: true });
+    ok(st.sefaz && st.sefaz.cStat === "107", "status da SEFAZ: " + (st.sefaz && st.sefaz.xMotivo));
+    const z = await svc.zipMes({ mes: r1.dhEmi.slice(0, 7), ambiente: "homologacao" });
+    fs.writeFileSync(path.join(saida, "mes.zip"), z.zip);
+    ok(z.quantidade === 2, "ZIP do mes para o contador com " + z.quantidade + " notas");
+  } catch (e) {
+    console.error("ERRO", e);
+    process.exitCode = 1;
+  }
+  srv.close();
+});
