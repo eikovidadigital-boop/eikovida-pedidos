@@ -91,6 +91,13 @@
   .pedcard .pcrow b{color:#111;font-size:15px}
   .pedcard .pcst{color:#2563EB;font-weight:700}
   .pedcard .pcrow2{display:flex;justify-content:space-between;font-size:12px;color:#888;margin-top:2px}
+  .oleobox{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-top:7px;background:#fff;border:1px solid #e3dfd2;border-radius:8px;padding:6px 4px;text-align:center}
+  .oleobox small{display:block;font-size:10px;color:#8a8577;line-height:1.2}
+  .oleobox b{display:block;font-size:12.5px;color:#3d3a30;margin-top:2px}
+  .oleobox i{display:block;font-style:normal;font-size:10px;color:#8a8577}
+  .oleobox .zero b{color:#c9c5b8;font-weight:600}
+  .oleotot{background:#fbfaf6;border:1px solid #e3dfd2;border-radius:10px;padding:8px 10px;margin:0 0 10px}
+  .oleotot .oleobox{background:transparent;border:none;padding:4px 0 0;margin:0}
   .drawer-ov{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:30;opacity:0;pointer-events:none;transition:.2s}
   .drawer-ov.on{opacity:1;pointer-events:auto}
   .drawer{position:fixed;top:0;left:0;bottom:0;width:280px;max-width:84%;background:#fff;z-index:31;transform:translateX(-102%);transition:transform .25s;overflow-y:auto;box-shadow:2px 0 14px rgba(0,0,0,.25)}
@@ -725,6 +732,85 @@ const ORD_ALFA=(function(){try{return new Intl.Collator("pt-BR",{sensitivity:"ba
 function cmpItemAlfa(x,y){return ORD_ALFA.compare(String((x&&x.nome)||"").trim(),String((y&&y.nome)||"").trim())||ORD_ALFA.compare(String((x&&x.codigo)||""),String((y&&y.codigo)||""));}
 function ordenarItens(a){return (a||[]).filter(Boolean).slice().sort(cmpItemAlfa);}
 function itensDe(o){const i=o&&o.itens;if(Array.isArray(i))return ordenarItens(i);if(i&&typeof i==="object")return ordenarItens(Object.keys(i).sort((a,b)=>a-b).map(k=>i[k]));return [];}
+
+/* ====== OLEO POR PEDIDO (so o administrador ve; nao aparece na copia do cliente) ======
+   Categorias (decisao do Paulo, 15/12/2026):
+   - Coco extra virgem: coco 100, 200, 500 ml e spray 100 ml
+   - Oleo virgem: coco virgem 1 litro
+   - Oleos vegetais: linha de 30 ml e de 120 ml
+   O volume sai do nome do produto (ex.: "120ml", "1 LITRO"). No cadastro do produto
+   da para fixar a categoria e o volume na mao (campos oleoCat e ml). */
+const OLEO_CATS=[["cocoev","Coco extra virgem"],["virgem","Óleo virgem"],["vegetal","Óleos vegetais"]];
+const OLEO_NOME={cocoev:"Coco extra virgem",virgem:"Óleo virgem",vegetal:"Óleos vegetais"};
+function normTxtOleo(s){return String(s||"").normalize("NFD").replace(/[̀-ͯ]/g,"").toUpperCase();}
+function mlDoNome(nome){
+  const m=normTxtOleo(nome).match(/(\d+(?:[.,]\d+)?)\s*(ML|LITROS?|LTS?|L)(?![A-Z])/);
+  if(!m)return 0;
+  const n=parseFloat(m[1].replace(",","."))||0;
+  return /^L/.test(m[2])?Math.round(n*1000):Math.round(n);
+}
+function oleoAutoCat(nome,ml){
+  const t=normTxtOleo(nome);
+  if(!/(^|[^A-Z])OLEO([^A-Z]|$)/.test(t))return "";
+  if(/(^|[^A-Z])COCO([^A-Z]|$)/.test(t)){
+    if(/EXTRA[\s-]*VIRGEM/.test(t))return "cocoev";
+    if(/(^|[^A-Z])VIRGEM([^A-Z]|$)/.test(t))return "virgem";
+    return "";
+  }
+  return (ml===30||ml===120)?"vegetal":"";
+}
+function infoOleoProduto(p,nomeReserva){
+  const nome=(p&&p.nome)||nomeReserva||"";
+  const ml=(p&&Number(p.ml)>0)?Number(p.ml):mlDoNome(nome);
+  const fixo=(p&&p.oleoCat)||"";
+  if(fixo==="nao")return {cat:"",ml:ml,manual:true};
+  const cat=OLEO_NOME[fixo]?fixo:oleoAutoCat(nome,ml);
+  return {cat:cat,ml:ml,manual:!!OLEO_NOME[fixo]};
+}
+// produto que parece oleo mas nao entrou em nenhuma categoria: aparece para conferencia
+function oleoAConferir(p){
+  if(!p||p.oleoCat==="nao")return false;
+  const inf=infoOleoProduto(p);
+  return /(^|[^A-Z])OLEO([^A-Z]|$)/.test(normTxtOleo(p.nome))&&(!inf.cat||!(inf.ml>0));
+}
+function produtoDoItem(i){
+  if(!i)return null;
+  const cod=String(i.codigo||"").trim();
+  if(cod){const p=produtos.find(x=>String(x.codigo||"").trim()===cod);if(p)return p;}
+  const n=normTxtOleo(i.nome).trim();
+  return n?produtos.find(x=>normTxtOleo(x.nome).trim()===n)||null:null;
+}
+function oleoDoPedido(o){
+  const tot={cocoev:0,virgem:0,vegetal:0};let tem=false;
+  itensDe(o).forEach(i=>{
+    const inf=infoOleoProduto(produtoDoItem(i),i.nome);
+    const q=Number(i.qtd)||0;
+    if(inf.cat&&inf.ml>0&&q>0){tot[inf.cat]+=inf.ml*q;tem=true;}
+  });
+  return tem?tot:null;
+}
+function fmtMl(ml){return ml?Math.round(ml).toLocaleString("pt-BR")+" ml":"—";}
+function fmtLitro(ml){return ml>=1000?(ml/1000).toLocaleString("pt-BR",{maximumFractionDigits:2})+" L":"";}
+function gradeOleo(t){
+  return `<div class="oleobox">${OLEO_CATS.map(([k,r])=>`<div class="${t[k]?"":"zero"}"><small>${r}</small><b>${fmtMl(t[k])}</b>${t[k]>=1000?`<i>${fmtLitro(t[k])}</i>`:""}</div>`).join("")}</div>`;
+}
+function blocoOleo(o){
+  if(!ehAdmin)return "";
+  const t=oleoDoPedido(o);
+  return t?gradeOleo(t):"";
+}
+function totalOleoLista(arr){
+  if(!ehAdmin)return "";
+  const tot={cocoev:0,virgem:0,vegetal:0};let n=0;
+  arr.forEach(o=>{
+    if(/cancel|devolv|recus/i.test(String(o.situacao||"")))return;
+    if(/or[cç]amento/i.test(String(o.status||o.tipo||"")))return;
+    const t=oleoDoPedido(o);if(!t)return;
+    n++;OLEO_CATS.forEach(([k])=>{tot[k]+=t[k];});
+  });
+  if(!n)return "";
+  return `<div class="oleotot"><div style="font-size:12px;font-weight:700;color:#5b5646">🫙 Óleo nos pedidos desta lista <span style="font-weight:400;color:#8a8577">(${n} pedido${n>1?"s":""}, sem cancelados e orçamentos)</span></div>${gradeOleo(tot)}</div>`;
+}
 function semear(){const u={};SEED.forEach(p=>{u[db.ref("produtos").push().key]=p;});db.ref("produtos").update(u);}
 
 /* ====== NAV ====== */
@@ -3615,10 +3701,11 @@ function htmlListaCentral(){
         <div class="pcrow2"><span>${o.dataFaturamento?"Faturamento: "+dataBr(o.dataFaturamento):(o.cidade?esc(o.cidade):"")}</span><span style="color:${corSit};font-weight:800">${est.icone} ${esc(sit)}</span></div>
         <div class="pcrow2"><span>${o.cond?esc(o.cond):""}</span><span></span></div>
         <div class="pcrow2"><span>Vendedor: ${esc(o.vendedor||"")}</span><span style="color:#999">${esc(o.representada||"EIKO VIDA")}</span></div>
+        ${blocoOleo(o)}
       </div>${o._pendente?'':det}</div>`;
   }).join("");
   const aviso=total>LIM?`<div style="text-align:center;color:var(--cinza);font-size:12px;padding:12px">Mostrando os ${LIM} mais recentes de ${total}. Use a busca para achar outros.</div>`:"";
-  return `<div class="${document.body.classList.contains("pc")?"colunas":""}">${lista}</div>`+aviso+`<div style="height:76px"></div>`;
+  return totalOleoLista(arr)+`<div class="${document.body.classList.contains("pc")?"colunas":""}">${lista}</div>`+aviso+`<div style="height:76px"></div>`;
 }
 
 function filtrarCentral(q){buscaCentral=q;const el=document.getElementById("listaCentral");if(el)el.innerHTML=htmlListaCentral();}
@@ -4968,6 +5055,17 @@ function viewProdutos(){
     <label class="lb" style="margin-top:8px;display:block">…ou cole o endereço de uma imagem</label>
       <input class="inp" id="pImg" placeholder="https://…" value="${prodEdit?esc((prodEdit.imagem||"").indexOf("data:")===0?"":(prodEdit.imagem||"")):''}" style="margin-top:2px"/>
     </div>
+    ${(()=>{const pe=prodEdit||{};const auto=infoOleoProduto({nome:pe.nome||""});const fixo=pe.oleoCat||"";
+      return `<div style="margin-top:10px;background:#fbfaf6;border:1px solid #e3dfd2;border-radius:10px;padding:10px">
+      <div style="font-size:13px;font-weight:700;color:#5b5646">🫙 Cálculo de óleo nos pedidos</div>
+      <div style="font-size:11.5px;color:#8a8577;margin:2px 0 6px">Automático pelo nome: <b>${auto.cat?OLEO_NOME[auto.cat]:"não entra"}</b>${auto.ml?" · "+fmtMl(auto.ml):""}. Só mude se estiver errado.</div>
+      <div class="fgrid">
+        <div><label class="lb">Categoria</label><select class="inp" id="pOleoCat">
+          <option value="" ${fixo===""?"selected":""}>Automático</option>
+          ${OLEO_CATS.map(([k,r])=>`<option value="${k}" ${fixo===k?"selected":""}>${r}</option>`).join("")}
+          <option value="nao" ${fixo==="nao"?"selected":""}>Não entra no cálculo</option></select></div>
+        <div><label class="lb">Volume (ml)</label><input class="inp" id="pMl" inputmode="numeric" placeholder="${auto.ml?"automático: "+auto.ml:"ex.: 120"}" value="${Number(pe.ml)>0?esc(String(pe.ml)):""}"/></div>
+      </div></div>`;})()}
     <div style="margin-top:10px;background:#f2f9f2;border-radius:10px;padding:10px">
       <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600">
         <input type="checkbox" id="pCatalogo" ${(!prodEdit||prodEdit.catalogo!==false)?"checked":""} style="width:18px;height:18px"/> Mostrar no catálogo virtual</label>
@@ -4999,12 +5097,21 @@ function viewProdutos(){
         <b style="font-size:13px;display:block">${esc(p.nome)}</b>
         <small style="color:var(--cinza)">${p.codigo?"Cód: "+esc(p.codigo)+" · ":""}<b style="color:var(--verde)">${brl(p.atacado)}</b>${p.estoque!==""&&p.estoque!=null?" · Est: "+esc(String(p.estoque)):""}</small>
         ${p.categoria?`<div><span class="badge b-cat" style="margin-top:3px;display:inline-block">${esc(p.categoria)}</span></div>`:""}
+        ${ehAdmin?(()=>{const inf=infoOleoProduto(p);
+          if(inf.cat&&inf.ml>0)return `<div style="font-size:11px;color:#5b5646;margin-top:3px">🫙 ${fmtMl(inf.ml)} · ${OLEO_NOME[inf.cat]}${inf.manual?" (manual)":""}</div>`;
+          if(oleoAConferir(p))return `<div style="font-size:11px;color:#b45309;margin-top:3px;font-weight:700">⚠️ Óleo sem categoria ou volume — confira no ✎</div>`;
+          return "";})():""}
       </div>
       ${ehAdmin?`<button class="icbtn ${p.ativo===false?"btn-r":"btn-g"}" title="${p.ativo===false?"Indispon\u00edvel":"Dispon\u00edvel"}" onclick="alternarAtivo('${p.id}')">${p.ativo===false?"\u26d4":"\u2714"}</button>
       <button class="icbtn btn-g" onclick="editarProduto('${p.id}')">✎</button>
       <button class="icbtn btn-r" onclick="excluirProd('${p.id}')">🗑</button>`:`<button class="icbtn btn-g" onclick="verProdutoVend('${p.id}')">👁</button>`}
     </div>`).join("");
-  return `<h2 class="tit">Produtos</h2>${catManage}${add}${chipsRep}${busca}${chips}${lista?`<div class="${document.body.classList.contains("pc")?"colunas":""}">${lista}</div>`:'<div class="vazio">Nenhum produto</div>'}`;
+  const resumoOleo=ehAdmin?(()=>{const c={cocoev:0,virgem:0,vegetal:0};produtos.forEach(p=>{const i=infoOleoProduto(p);if(i.cat&&i.ml>0)c[i.cat]++;});
+    const conf=produtos.filter(oleoAConferir);
+    return `<div class="oleotot"><div style="font-size:12px;font-weight:700;color:#5b5646">🫙 Produtos que entram no cálculo de óleo</div>
+      <div style="font-size:12px;color:#5b5646;margin-top:3px">${OLEO_CATS.map(([k,r])=>r+": <b>"+c[k]+"</b>").join(" · ")}</div>
+      ${conf.length?`<div style="font-size:12px;color:#b45309;margin-top:4px">⚠️ A conferir: ${conf.map(p=>esc(p.nome)).join(", ")}</div>`:`<div style="font-size:11.5px;color:#2F6B4F;margin-top:3px">✓ Todos os óleos têm categoria e volume.</div>`}</div>`;})():"";
+  return `<h2 class="tit">Produtos</h2>${catManage}${add}${resumoOleo}${chipsRep}${busca}${chips}${lista?`<div class="${document.body.classList.contains("pc")?"colunas":""}">${lista}</div>`:'<div class="vazio">Nenhum produto</div>'}`;
 }
 function excluirCatProd(id){
   if(!ehAdmin){toast("Somente o administrador");return;}
@@ -5067,7 +5174,9 @@ function salvarProduto(){
     imagem:fotoTmp||val("pImg")||"",
     codbarras:val("pBarra")||"",ncm:val("pNcm")||"",
     descricao:val("pDesc")||"",
-    catalogo:!!(document.getElementById("pCatalogo")||{}).checked
+    catalogo:!!(document.getElementById("pCatalogo")||{}).checked,
+    oleoCat:val("pOleoCat")||null,
+    ml:(parseInt(String(val("pMl")).replace(/\D/g,""),10)||null)
   };
   if(!o.nome){toast("Informe o nome");return;}
   if(prodEdit){db.ref("produtos/"+prodEdit.id).update(o);prodEdit=null;toast("Produto atualizado");}
