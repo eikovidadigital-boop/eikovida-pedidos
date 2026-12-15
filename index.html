@@ -720,7 +720,11 @@ function reconstruirPedidos(){
   pedidos=[...pend,...pedidosRemoto.filter(p=>!chaves.has(p.id))].sort((a,b)=>(+new Date(b.data||0)||0)-(+new Date(a.data||0)||0));
 }
 function toArr(o){return o?Object.keys(o).map(k=>({id:k,...o[k]})):[];}
-function itensDe(o){const i=o&&o.itens;if(Array.isArray(i))return i;if(i&&typeof i==="object")return Object.keys(i).sort((a,b)=>a-b).map(k=>i[k]);return [];}
+// itens do pedido SEMPRE em ordem alfabetica (tela, Central, PDF, WhatsApp), qualquer que seja a ordem de digitacao
+const ORD_ALFA=(function(){try{return new Intl.Collator("pt-BR",{sensitivity:"base",numeric:true});}catch(e){return {compare:(a,b)=>a<b?-1:a>b?1:0};}})();
+function cmpItemAlfa(x,y){return ORD_ALFA.compare(String((x&&x.nome)||"").trim(),String((y&&y.nome)||"").trim())||ORD_ALFA.compare(String((x&&x.codigo)||""),String((y&&y.codigo)||""));}
+function ordenarItens(a){return (a||[]).filter(Boolean).slice().sort(cmpItemAlfa);}
+function itensDe(o){const i=o&&o.itens;if(Array.isArray(i))return ordenarItens(i);if(i&&typeof i==="object")return ordenarItens(Object.keys(i).sort((a,b)=>a-b).map(k=>i[k]));return [];}
 function semear(){const u={};SEED.forEach(p=>{u[db.ref("produtos").push().key]=p;});db.ref("produtos").update(u);}
 
 /* ====== NAV ====== */
@@ -3134,8 +3138,10 @@ function viewCabecalho(){
   `;
 }
 
+function nomeLinhaCarrinho(id,it){const p=produtos.find(x=>x.id===id);return {nome:(p?p.nome:it&&it.nome)||"",codigo:(p?p.codigo:it&&it.codigo)||""};}
+function linhasCarrinhoAlfa(){return Object.entries(carrinho).sort((a,b)=>cmpItemAlfa(nomeLinhaCarrinho(a[0],a[1]),nomeLinhaCarrinho(b[0],b[1])));}
 function viewItens(){
-  const linhas=Object.entries(carrinho);
+  const linhas=linhasCarrinhoAlfa();
   if(linhas.length===0)
     return `<div class="vazio"><div class="em">🛒</div><div>Nenhum item no pedido.</div></div>
       <button class="btn btn-o" style="width:100%" onclick="buscaItem=true;render()">＋ Novo Item</button>`;
@@ -3340,7 +3346,7 @@ function limparUndefined(obj){
 function finalizar(enviar){
   if(!clienteSel){toast("Escolha um cliente");subAbaPedido="cab";render();return;}
   if(!ped.cond){toast("Escolha a condição de pagamento");subAbaPedido="cab";render();return;}
-  const linhas=Object.entries(carrinho);
+  const linhas=linhasCarrinhoAlfa();
   if(linhas.length===0){toast("Adicione itens");subAbaPedido="itens";render();return;}
   let cli=clientes.find(c=>c.id===clienteSel);
   if(!cli){

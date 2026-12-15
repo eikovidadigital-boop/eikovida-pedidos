@@ -252,6 +252,55 @@ function aguardarAcesso(ms){return new Promise(r=>{if(acessoPronto)return r(true
   try{firebase.auth().onAuthStateChanged(u=>{if(u)liberar();else tentar();});}catch(e){liberar();}
 })();
 
+/* ====== ORDEM ALFABETICA DOS ITENS (vale para tela, nuvem, WhatsApp e PDF) ====== */
+const ORD_ALFA=(function(){try{return new Intl.Collator("pt-BR",{sensitivity:"base",numeric:true});}catch(e){return {compare:(a,b)=>a<b?-1:a>b?1:0};}})();
+function ordenarItens(lista){
+  const a=Array.isArray(lista)?lista.slice():(lista&&typeof lista==="object"?Object.values(lista):[]);
+  return a.filter(Boolean).sort((x,y)=>ORD_ALFA.compare(String(x.nome||"").trim(),String(y.nome||"").trim())||ORD_ALFA.compare(String(x.codigo||""),String(y.codigo||"")));
+}
+
+/* ====== FILA DO PEDIDO: o pedido fica guardado no aparelho e so sai daqui
+   quando a nuvem confirma. Antes o WhatsApp abria antes da gravacao terminar
+   e, no celular, o pedido se perdia no caminho. ====== */
+const FILA_CAT="eiko_cat_fila";
+const FILA_CAT_VALIDADE=30*24*3600*1000;
+function lerFilaCat(){try{const a=JSON.parse(localStorage.getItem(FILA_CAT)||"[]");return Array.isArray(a)?a.filter(x=>x&&x.id&&x.qid&&(Date.now()-(x.criadoEm||0))<FILA_CAT_VALIDADE):[];}catch(e){return [];}}
+function gravarFilaCat(a){try{localStorage.setItem(FILA_CAT,JSON.stringify(a));return true;}catch(e){return false;}}
+function tirarDaFilaCat(qid){gravarFilaCat(lerFilaCat().filter(x=>x.qid!==qid));}
+function naFilaCat(id){return !!id&&lerFilaCat().some(x=>x.id===id);}
+function comPrazo(p,ms){return Promise.race([p.then(()=>true,()=>false),new Promise(r=>setTimeout(()=>r(false),ms))]);}
+const enviandoCat={};
+function gravarEntradaCat(e){
+  if(enviandoCat[e.qid])return enviandoCat[e.qid];
+  const p=(async()=>{
+    if(!await aguardarAcesso(20000))throw new Error("sem acesso");
+    if(e.tipo==="alt"){
+      // alteracao de pedido que ainda nao subiu: primeiro sobe o pedido, depois a alteracao
+      const base=lerFilaCat().find(x=>x.tipo==="novo"&&x.id===e.id);
+      if(base)await gravarEntradaCat(base);
+      await db.ref("pedidos/"+e.id).update(e.mud);
+    }else{
+      // chave fixa: reenviar nunca duplica e nunca apaga o que o administrador ja mexeu
+      if(e.cadastro&&e.cadKey){const rc=db.ref("clientes/"+e.cadKey);const sc=await rc.once("value");if(!sc.exists())await rc.set(e.cadastro);}
+      const rp=db.ref("pedidos/"+e.id);const sp=await rp.once("value");if(!sp.exists())await rp.set(e.pedido);
+    }
+    tirarDaFilaCat(e.qid);
+  })();
+  enviandoCat[e.qid]=p;
+  p.then(()=>{delete enviandoCat[e.qid];},()=>{delete enviandoCat[e.qid];});
+  return p;
+}
+function processarFilaCat(){
+  const f=lerFilaCat();gravarFilaCat(f);
+  f.filter(e=>e.tipo==="novo").forEach(e=>{gravarEntradaCat(e).catch(()=>{});});
+  f.filter(e=>e.tipo!=="novo").forEach(e=>{gravarEntradaCat(e).catch(()=>{});});
+}
+quandoAcesso(processarFilaCat);
+window.addEventListener("online",processarFilaCat);
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")processarFilaCat();});
+try{db.ref(".info/connected").on("value",s=>{if(s.val()===true)processarFilaCat();});}catch(e){}
+setInterval(()=>{if(lerFilaCat().length)processarFilaCat();},30000);
+
 
 let produtos=[],empresa={},cfg={},cat="",carrinho={},prodAberto=null;
 const REPRES=(()=>{try{const r=new URLSearchParams(location.search).get("r");return r&&r.toUpperCase()!=="TODAS"?r.trim():"";}catch(e){return "";}})();
@@ -515,7 +564,7 @@ function itensPedido(){
   return Object.keys(carrinho).map(id=>{
     const p=produtos.find(x=>x.id===id);if(!p)return null;
     return {codigo:p.codigo||"",nome:p.nome,qtd:carrinho[id],preco:Number(precoFinal(p))||0,embalagem:p.embalagem||"UN/1",codbarras:p.codbarras||""};
-  }).filter(Boolean);
+  }).filter(Boolean).sort((x,y)=>ORD_ALFA.compare(String(x.nome||"").trim(),String(y.nome||"").trim())||ORD_ALFA.compare(String(x.codigo||""),String(y.codigo||"")));
 }
 function pedidoMinimo(){return (cfg&&Number(cfg.pedidoMinimo)>0)?Number(cfg.pedidoMinimo):0;}
 function abrirCheckout(){
@@ -943,11 +992,13 @@ async function acharPorCnpj(d){
     return achado;
   }catch(e){return null;}
 }
-function enviarPedido(){
-  if(navigator.onLine&&!acessoPronto){alert("Um instante — finalizando a conexão. Tente novamente em alguns segundos.");return;}
+let enviandoPedido=false;
+async function enviarPedido(){
+  if(enviandoPedido)return;
   const v=id=>{const e=document.getElementById(id);return e?(e.value||"").trim():"";};
   const itens=itensPedido();
-  const total=itens.reduce((s,i)=>s+i.qtd*i.preco,0);
+  if(!itens.length){alert("Seu carrinho est\u00e1 vazio.");return;}
+  const total=Math.round(itens.reduce((s,i)=>s+i.qtd*i.preco,0)*100)/100;
   let dados,cadastro=null;
   if(modoCad==="confirma"&&cliIdent){
     const fone=v("cFone"),nome=v("cNome");
@@ -968,44 +1019,61 @@ function enviarPedido(){
       email:v("cEmail"),obsCli:v("cObs")};
   }
   Object.assign(dados,{itens:itens,bruto:total,total:total,status:"aberto",tipo:"Pedido",
-    situacao:"Aguardando confirmação",origem:"catalogo",vendedor:"CATÁLOGO ONLINE",
-    tabela:TABELA||"Padrão",cond:"",forma:"",data:new Date().toISOString()});
+    situacao:"Aguardando confirma\u00e7\u00e3o",origem:"catalogo",vendedor:"CAT\u00c1LOGO ONLINE",
+    tabela:TABELA||"Padr\u00e3o",cond:"",forma:"",data:new Date().toISOString()});
   const alterando=editandoPedido?{id:editandoPedido.id,numero:editandoPedido.numero}:null;
-  let chave="";
+  let chave="",entrada;
   if(alterando){
     // grava SOMENTE o que e do cliente. situacao e status ficam intactos:
     // se o administrador aceitou neste instante, o aceite dele continua valendo.
     const mud={itens:itens,bruto:total,total:total,obsCli:dados.obsCli||"",
       contato:dados.contato||"",whats:dados.whats||"",
       alteradoEm:new Date().toISOString(),alteradoPor:"cliente"};
-    try{db.ref("pedidos/"+alterando.id).update(mud);}catch(e){}
     chave=alterando.id;
+    entrada={id:chave,tipo:"alt",mud:mud,criadoEm:Date.now()};
     const ant=pedidoAtual||{};
-    dados.situacao=ant.situacao||"Aguardando confirmação";
+    dados.situacao=ant.situacao||"Aguardando confirma\u00e7\u00e3o";
     dados.numero=ant.numero||alterando.numero||"";
     dados.data=ant.data||dados.data;
   }else{
-    try{
-      if(cadastro){const rc=db.ref("clientes").push(cadastro);dados.clienteId=rc.key;}
-      const ref=db.ref("pedidos").push(dados);
-      chave=ref.key;
-    }catch(e){}
+    chave=db.ref("pedidos").push().key;
+    let cadKey="";
+    if(cadastro){cadKey=db.ref("clientes").push().key;dados.clienteId=cadKey;}
+    entrada={id:chave,tipo:"novo",pedido:dados,cadastro:cadastro,cadKey:cadKey,criadoEm:Date.now()};
   }
+  entrada.qid=chave+"_"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+  entrada=JSON.parse(JSON.stringify(entrada));
+  // 1) guarda no aparelho ANTES de qualquer coisa
+  const fila=lerFilaCat();fila.push(entrada);gravarFilaCat(fila);
   pedidoAtual={id:chave,...dados};
   try{localStorage.setItem("eiko_meupedido",chave);}catch(e){}
 
-  let txt="*"+(alterando?"PEDIDO ALTERADO PELO CLIENTE":"NOVO PEDIDO — CATÁLOGO ONLINE")+"*\n"
-    +(alterando&&dados.numero?"_Pedido nº "+dados.numero+" — esta é a lista atualizada_\n":"")
+  // 2) envia e espera a nuvem confirmar
+  enviandoPedido=true;
+  document.getElementById("checkBody").innerHTML=`<div class="ok">
+      <div class="ic">\u23f3</div>
+      <h3 style="margin-top:10px">Enviando seu pedido\u2026</h3>
+      <p style="color:var(--cinza);font-size:14px;margin-top:8px;line-height:1.5">N\u00e3o feche esta p\u00e1gina. Leva s\u00f3 alguns segundos.</p></div>`;
+  const envio=gravarEntradaCat(entrada);
+  const confirmou=await comPrazo(envio,15000);
+  enviandoPedido=false;
+
+  // 3) so agora vai para o WhatsApp
+  let txt="*"+(alterando?"PEDIDO ALTERADO PELO CLIENTE":"NOVO PEDIDO \u2014 CAT\u00c1LOGO ONLINE")+"*\n"
+    +(alterando&&dados.numero?"_Pedido n\u00ba "+dados.numero+" \u2014 esta \u00e9 a lista atualizada_\n":"")
     +"\n*Loja:* "+dados.cliente+"\n*Contato:* "+dados.contato+"\n*WhatsApp:* "+dados.whats;
   if(dados.cnpj)txt+="\n*CNPJ:* "+dados.cnpj;
   if(dados.cidade)txt+="\n*Cidade:* "+dados.cidade;
   if(dados.endereco)txt+="\n*Entrega:* "+dados.endereco;
-  if(cadastro)txt+="\n_(cliente novo — cadastro criado pelo catálogo)_";
+  if(cadastro)txt+="\n_(cliente novo \u2014 cadastro criado pelo cat\u00e1logo)_";
   txt+="\n\n*ITENS*\n";
-  itens.forEach(i=>{txt+="• "+i.qtd+"x "+i.nome+(i.codigo?" (cód "+i.codigo+")":"")+" — "+brl(i.qtd*i.preco)+"\n";});
-  txt+="\n*TOTAL: "+brl(total)+"*\n_Tabela padrão · pagamento a combinar_";
+  itens.forEach(i=>{txt+="\u2022 "+i.qtd+"x "+i.nome+(i.codigo?" (c\u00f3d "+i.codigo+")":"")+" \u2014 "+brl(i.qtd*i.preco)+"\n";});
+  txt+="\n*TOTAL: "+brl(total)+"*\n_Tabela padr\u00e3o \u00b7 pagamento a combinar_";
   if(dados.obsCli)txt+="\n\n*Obs:* "+dados.obsCli;
-  window.open("https://wa.me/"+zap()+"?text="+encodeURIComponent(txt),"_blank");
+  txt+="\n\nRef.: "+String(chave).slice(-6);
+  txt+=confirmou?"\n\u2705 Registrado no sistema":"\n\u26a0\ufe0f Conex\u00e3o fraca no envio: o pedido ficou guardado no celular do cliente e entra no sistema assim que a internet voltar.";
+  const urlZap="https://wa.me/"+zap()+"?text="+encodeURIComponent(txt);
+  try{window.open(urlZap,"_blank");}catch(e){}
 
   pararEdicao();
   querCadastrar=false;
@@ -1014,9 +1082,17 @@ function enviarPedido(){
       <div class="ic">✅</div>
       <h3 style="margin-top:10px">${alterando?"Pedido atualizado!":"Pedido enviado!"}</h3>
       <p style="color:var(--cinza);font-size:14px;margin-top:8px;line-height:1.5">${alterando?"Seu pedido foi alterado. Você ainda pode mexer nele enquanto não for confirmado pela nossa equipe.":(cadastro?"Seu cadastro foi criado e o pedido registrado.":"Pedido registrado.")} Vamos confirmar as condições de pagamento pelo WhatsApp.</p>
+      <div id="avisoEnvio">${confirmou?"":`<div style="background:#fff7e6;border:1px solid #f3d9a4;border-radius:10px;padding:11px;font-size:13px;color:#92600a;margin-top:12px;line-height:1.45">⏳ A conexão está fraca. Seu pedido ficou <b>guardado neste celular</b> e será enviado sozinho assim que a internet voltar. Se puder, deixe esta página aberta por alguns instantes.</div>`}</div>
+      <a class="btnV" style="display:block;text-decoration:none;background:#25D366;margin-top:14px" href="${urlZap}" target="_blank" rel="noopener">📲 Enviar cópia no WhatsApp</a>
       <button class="btnV" onclick="baixarEspelho()">📄 Baixar cópia do pedido</button>
       <button class="btnV" style="background:#fff;color:var(--verde);border:2px solid var(--verde)" onclick="abrirStatus()">🔔 Acompanhar meu pedido</button>
       <button class="btnV" style="background:#eee;color:#555" onclick="fecharTudo()">Voltar ao catálogo</button></div>`;
+  if(!confirmou){const qid=entrada.qid;const vigia=setInterval(()=>{
+    const a=document.getElementById("avisoEnvio");if(!a){clearInterval(vigia);return;}
+    if(lerFilaCat().some(x=>x.qid===qid))return;
+    clearInterval(vigia);
+    a.innerHTML='<div style="background:#f2f9f2;border:1px solid #cfe6d5;border-radius:10px;padding:11px;font-size:13px;color:#2F6B4F;margin-top:12px">\u2705 Conex\u00e3o voltou: pedido registrado no sistema.</div>';
+  },3000);}
 }
 function baixarEspelho(){
   const o=pedidoAtual;if(!o){alert("Pedido não encontrado.");return;}
@@ -1046,7 +1122,7 @@ function baixarEspelho(){
   doc.text("UNIT.",M+146,y,{align:"right"});doc.text("TOTAL",M+W,y,{align:"right"});y+=2;
   doc.line(M,y,M+W,y);y+=5;
   doc.setFont("helvetica","normal");
-  (o.itens||[]).forEach(i=>{
+  ordenarItens(o.itens).forEach(i=>{
     if(y>272){doc.addPage();y=20;}
     doc.text(String(i.codigo||""),M,y);
     doc.text(doc.splitTextToSize(String(i.nome||""),95)[0],M+20,y);
@@ -1105,7 +1181,9 @@ function mostrarStatus(id){
   const ref=db.ref("pedidos/"+id);
   const cb=ref.on("value",sn=>{
     const o=sn.val();
-    if(!o){document.getElementById("statusBody").innerHTML='<div class="ok">Pedido não encontrado.</div>';return;}
+    if(!o){
+      if(naFilaCat(id)){processarFilaCat();document.getElementById("statusBody").innerHTML='<div class="ok"><div class="ic">\u23f3</div><p style="margin-top:8px;line-height:1.5">Seu pedido est\u00e1 guardado neste celular e ser\u00e1 enviado assim que a conex\u00e3o voltar.</p></div>';return;}
+      document.getElementById("statusBody").innerHTML='<div class="ok">Pedido não encontrado.</div>';return;}
     pedidoAtual={id:id,...o};
     checarBloqueioEdicao(id,o);
     const st=o.situacao||"Aguardando confirmação";
