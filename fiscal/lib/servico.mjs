@@ -195,8 +195,8 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
         }
         if (["103", "105"].includes(p.cStatLote) && !p.cStat) { rec.status = "processando"; return gravar(amb, rec); }
         if (p.cStat === "204" || p.cStatLote === "204") { return aplicarConsulta(amb, rec, c); }
-        if (p.cStat === "539" || p.cStatLote === "539") {
-          // numero ja usado por outro sistema (ex.: Bling): pula e tenta o seguinte
+        if (["539", "206"].includes(p.cStat) || ["539", "206"].includes(p.cStatLote)) {
+          // numero ja usado (539) ou ja inutilizado (206) por outro sistema (ex.: Bling): pula e tenta o seguinte
           rec.pulados = (rec.pulados || []).concat([{ numero: rec.numero, serie: rec.serie, motivo: rec.xMotivo }]);
           rec.status = "pular";
           continue;
@@ -205,7 +205,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
         rec.status = "rejeitada";
         return gravar(amb, rec);
       }
-      rec.status = "rejeitada"; rec.xMotivo = "Vários números seguidos já usados por outro sistema. Confira o próximo número em Menu › Nota Fiscal › Numeração.";
+      rec.status = "rejeitada"; rec.xMotivo = "Vários números seguidos já usados ou inutilizados por outro sistema. Confira o próximo número em Menu › Nota Fiscal › Numeração.";
       return gravar(amb, rec);
     });
   }

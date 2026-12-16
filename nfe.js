@@ -39,6 +39,8 @@ function aliqInterestadual(ufO, ufD, origem) {
   return 12;
 }
 // situacoes de ICMS do Simples Nacional que o emissor monta sem calculo de imposto
+// UFs cuja SEFAZ nao aceita destinatario contribuinte isento de IE (indIEDest=2 => rejeicao 805)
+const UF_SEM_ISENTO = ["AM", "BA", "CE", "GO", "MG", "MS", "MT", "PE", "RN", "SE", "SP"];
 const SIT_SIMPLES = { "102": "102 - Simples sem crédito", "103": "103 - Simples isento (faixa)", "300": "300 - Imune", "400": "400 - Não tributada", "500": "500 - ICMS já cobrado por ST" };
 const SIT_ST = ["500", "60"];
 const UFS = "AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO".split(" ");
@@ -188,8 +190,13 @@ function montarNota(o) {
   const ieTxt = String(cli.ie || "").trim();
   let indIE = 9, ie = "";
   if (/isent/i.test(ieTxt)) indIE = ehCnpj ? 2 : 9;
+  // estes estados nao aceitam destinatario "isento de IE" (rejeicao 805): vai como nao contribuinte
+  if (indIE === 2 && UF_SEM_ISENTO.includes(uf)) {
+    indIE = 9;
+    avisos.push("Cliente isento de IE em " + uf + ": esse estado não aceita \"isento\" na nota, então ela sai como NÃO contribuinte (consumidor final). Se a loja tem IE, preencha no cadastro antes de emitir.");
+  }
   else if (soDig(ieTxt).length >= 2 && ehCnpj) { indIE = 1; ie = soDig(ieTxt); }
-  if (ehCnpj && indIE === 9) avisos.push("Cliente com CNPJ e sem inscrição estadual: a nota sai como NÃO contribuinte (consumidor final). Se a loja tem IE, preencha no cadastro antes de emitir.");
+  if (ehCnpj && indIE === 9 && !/isent/i.test(ieTxt)) avisos.push("Cliente com CNPJ e sem inscrição estadual: a nota sai como NÃO contribuinte (consumidor final). Se a loja tem IE, preencha no cadastro antes de emitir.");
   const consumidorFinal = indIE === 9 || !!o.consumidorFinal;
   const dentro = uf === ufEmit;
   if (!dentro && consumidorFinal) avisos.push("Venda para outro estado a consumidor final: pode gerar DIFAL a recolher. Confirme com o contador.");
@@ -250,7 +257,7 @@ function montarNota(o) {
     if (gt && !gtinDvOk(gt)) erros.push("Código de barras errado no produto " + nome + " (" + gt + "): o último dígito não confere. Corrija pela etiqueta do produto em Produtos ou apague o código.");
     else if (gt) it.codigo_barras_comercial = gt;
     if (soDig(p.cest).length === 7) it.cest = soDig(p.cest);
-    else if (st) avisos.push("Produto com ICMS por ST sem CEST: " + nome);
+    else if (st) erros.push("Produto com ICMS por ST sem CEST (a SEFAZ recusa a nota): " + nome + ". Preencha o CEST de 7 dígitos em Menu › Nota Fiscal › Produtos fiscais.");
     items.push(it);
   });
 

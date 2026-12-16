@@ -15,6 +15,7 @@ fs.mkdirSync(saida, { recursive: true });
 const ler = (f) => fs.readFileSync(path.join(dirCert, f));
 const recebidos = [];
 let numeroBling = null; // simula numero ja usado por outro sistema
+let numeroInutilizado = null; // simula numero inutilizado por outro sistema
 
 const autorizadas = new Map();
 const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: ler("ca.pem"), requestCert: true, rejectUnauthorized: true }, (req, res) => {
@@ -30,8 +31,8 @@ const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: 
       const chave = /Id="NFe(\d{44})"/.exec(b)[1];
       const nNF = Number(tag(b, "nNF"));
       fs.writeFileSync(path.join(saida, "enviada-" + nNF + ".xml"), b.replace(/^[\s\S]*?<enviNFe/, "<enviNFe").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
-      const cStat = nNF === numeroBling ? "539" : "100";
-      const xM = cStat === "100" ? "Autorizado o uso da NF-e" : "Rejeicao: Duplicidade de NF-e com diferenca na Chave de Acesso";
+      const cStat = nNF === numeroBling ? "539" : nNF === numeroInutilizado ? "206" : "100";
+      const xM = cStat === "100" ? "Autorizado o uso da NF-e" : cStat === "206" ? "Rejeicao: NF-e ja esta inutilizada na Base de dados da SEFAZ" : "Rejeicao: Duplicidade de NF-e com diferenca na Chave de Acesso";
       if (cStat === "100") autorizadas.set(chave, "135" + String(Date.now()).slice(-12));
       r = '<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>T</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>25</cUF><dhRecbto>2026-12-15T20:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>T</verAplic><chNFe>' + chave + "</chNFe><dhRecbto>2026-12-15T20:00:01-03:00</dhRecbto>" + (cStat === "100" ? "<nProt>" + autorizadas.get(chave) + "</nProt><digVal>AAAAAAAAAAAAAAAAAAAAAAAAAAA=</digVal>" : "") + "<cStat>" + cStat + "</cStat><xMotivo>" + xM + "</xMotivo></infProt></protNFe></retEnviNFe>";
     } else if (servico === "cons") {
@@ -115,6 +116,11 @@ srv.listen(0, async () => {
     const r2c = await svc.emitir({ ref: "ped-Nxyz-1", nota });
     ok(r2c.status === "autorizado" && r2c.numero === 1052 && r2c.chave === r2.chave, "reemissao usa o mesmo numero e a mesma chave");
 
+    // numero inutilizado em outro sistema (rejeicao 206): pula e sai com o seguinte
+    numeroInutilizado = 1053;
+    const r3 = await svc.emitir({ ref: "ped-Ninu-1", nota });
+    ok(r3.status === "autorizado" && r3.numero === 1054 && r3.pulados.length === 1 && r3.pulados[0].numero === 1053, "pulou o numero 1053 inutilizado em outro sistema e saiu com 1054");
+
     // inutilizacao
     erro = "";
     try { await svc.inutilizar({ serie: 1, ini: 1051, fim: 1051, justificativa: "Numero pulado por falha no sistema" }); } catch (e) { erro = e.message; }
@@ -130,7 +136,7 @@ srv.listen(0, async () => {
     ok(urlCadastro("AM") === "" && /svrs/.test(urlCadastro("PB")) && /sefaz\.pe/.test(urlCadastro("PE")), "consulta cadastro: PE direto, PB pela SVRS, UF sem servico avisa");
     const z = await svc.zipMes({ mes: r1.dhEmi.slice(0, 7), ambiente: "homologacao" });
     fs.writeFileSync(path.join(saida, "mes.zip"), z.zip);
-    ok(z.quantidade === 2, "ZIP do mes para o contador com " + z.quantidade + " notas");
+    ok(z.quantidade === 3, "ZIP do mes para o contador com " + z.quantidade + " notas");
   } catch (e) {
     console.error("ERRO", e);
     process.exitCode = 1;
