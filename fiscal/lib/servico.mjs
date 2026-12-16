@@ -13,7 +13,29 @@ const CANCELADA = ["101", "151", "155"];
 function erroUsuario(m, extra) { return Object.assign(new Error(m), { usuario: true }, extra || {}); }
 
 export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new Date() }) {
-  const ambienteAtual = () => (String(env.NFE_AMBIENTE || "").toLowerCase() === "producao" ? "producao" : "homologacao");
+  // NFE_AMBIENTE=producao no Netlify LIBERA a producao; dentro disso, o botao do app escolhe
+  // (config/ambiente). Sem escolha gravada vale o Netlify. Com NFE_AMBIENTE=homologacao
+  // (ex.: deploy preview) e sempre homologacao, qualquer que seja o botao.
+  const producaoLiberada = () => String(env.NFE_AMBIENTE || "").toLowerCase() === "producao";
+  async function ambienteAtual() {
+    if (!producaoLiberada()) return "homologacao";
+    const esc = await arm.getJSON("config/ambiente");
+    return esc && esc.ambiente === "homologacao" ? "homologacao" : "producao";
+  }
+  async function trocarAmbiente({ ambiente }) {
+    const novo = String(ambiente || "");
+    if (!["homologacao", "producao"].includes(novo)) throw erroUsuario("Ambiente inválido");
+    if (novo === "producao") {
+      if (!producaoLiberada()) throw erroUsuario("Produção não está liberada neste servidor: no Netlify, a variável NFE_AMBIENTE precisa estar como producao.");
+      const n = await numeracao();
+      if (!(n.producao && Number(n.producao.proximo) >= 1)) throw erroUsuario("Antes de ir para produção, informe a série e o próximo número de produção em Numeração.");
+      await cert();
+    }
+    const atual = (await arm.getJSON("config/ambiente")) || {};
+    const historico = (atual.historico || []).concat([{ quando: agora().toISOString(), de: await ambienteAtual(), para: novo }]).slice(-50);
+    await arm.setJSON("config/ambiente", { ambiente: novo, em: agora().toISOString(), historico });
+    return status();
+  }
   const prefixo = (amb) => (amb === "producao" ? "p" : "h");
   const ambDaRef = (ref) => (/^p-/.test(ref) ? "producao" : /^h-/.test(ref) ? "homologacao" : null);
   const tpAmb = (amb) => (amb === "producao" ? 1 : 2);
@@ -155,7 +177,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
 
   async function emitir({ ref: base, nota }) {
     if (!/^[A-Za-z0-9_-]{3,58}$/.test(String(base || ""))) throw erroUsuario("Referência inválida");
-    const amb = ambienteAtual();
+    const amb = await ambienteAtual();
     const ref = prefixo(amb) + "-" + base;
     const [c, em] = [await cert(), await emitente()];
     if (c.cnpj.slice(0, 8) !== so(em.cnpj).slice(0, 8)) throw erroUsuario("Certificado não pertence à empresa emitente");
@@ -275,7 +297,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
   }
 
   async function inutilizar({ serie, ini, fim, justificativa }) {
-    const amb = ambienteAtual();
+    const amb = await ambienteAtual();
     const s = Number(serie), a = Number(ini), b = Number(fim || ini);
     if (!(a >= 1 && b >= a && b - a < 1000)) throw erroUsuario("Faixa de números inválida");
     const j = String(justificativa || "").trim();
@@ -313,12 +335,12 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
   }
 
   async function status({ sefaz } = {}) {
-    const amb = ambienteAtual();
+    const amb = await ambienteAtual();
     let certificado = null, erroCert = "";
     try { certificado = resumoCert(await cert()); } catch (e) { erroCert = e.message; }
     const em = await arm.getJSON("config/emitente");
     const lista = await notas(amb);
-    const out = { ok: true, ambiente: amb, certificado, erroCert, emitente: em, numeracao: await numeracao(), buracos: await buracos(amb, lista), backup: await backupPendente(amb, lista) };
+    const out = { ok: true, ambiente: amb, producaoLiberada: producaoLiberada(), certificado, erroCert, emitente: em, numeracao: await numeracao(), buracos: await buracos(amb, lista), backup: await backupPendente(amb, lista) };
     if (sefaz && certificado && em) {
       try {
         const resp = await enviar(em.uf, amb, "stat", msgStatus(CUF[em.uf], tpAmb(amb)), await cert());
@@ -388,5 +410,5 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     return { disponivel: true, uf, cStat: r.cStat, xMotivo: r.xMotivo, lista: r.lista, ativas, naoEncontrado: r.cStat === "259" || (!r.lista.length && /n[aã]o cadastrado/i.test(r.xMotivo)) };
   }
 
-  return { ambienteAtual, salvarCertificado, salvarEmitente, salvarNumeracao, emitir, consultar, cancelar, cce, inutilizar, status, arquivo, zipMes, cert, cadastro };
+  return { ambienteAtual, trocarAmbiente, salvarCertificado, salvarEmitente, salvarNumeracao, emitir, consultar, cancelar, cce, inutilizar, status, arquivo, zipMes, cert, cadastro };
 }

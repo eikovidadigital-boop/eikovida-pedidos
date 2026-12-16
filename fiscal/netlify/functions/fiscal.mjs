@@ -3,7 +3,8 @@
 //
 // Variaveis no Netlify (Project configuration › Environment variables):
 //   NFE_CHAVE     senha da area fiscal (minimo 16 caracteres). Tambem tranca o cofre do certificado.
-//   NFE_AMBIENTE  "homologacao" (teste, sem valor fiscal) ou "producao"
+//   NFE_AMBIENTE  "homologacao" (teste, sem valor fiscal) ou "producao" (libera a producao;
+//                 o botao do app escolhe entre os dois sem novo deploy)
 //   NFE_ORIGENS   (opcional) enderecos do app autorizados, separados por virgula
 import { createHash, timingSafeEqual } from "node:crypto";
 import { armazemNetlify } from "../../lib/armazem.mjs";
@@ -62,6 +63,7 @@ export default async (req) => {
     if (rota === "status" && req.method === "GET") r = await svc.status({ sefaz: q("sefaz") === "1" });
     else if (rota === "certificado" && req.method === "POST") r = { ok: true, certificado: await svc.salvarCertificado(corpo) };
     else if (rota === "emitente" && req.method === "POST") r = { ok: true, emitente: await svc.salvarEmitente(corpo) };
+    else if (rota === "ambiente" && req.method === "POST") r = await svc.trocarAmbiente(corpo);
     else if (rota === "numeracao" && req.method === "POST") r = { ok: true, numeracao: await svc.salvarNumeracao(corpo) };
     else if (rota === "emitir" && req.method === "POST") r = { ok: true, ...(await svc.emitir(corpo)) };
     else if (rota === "consultar" && req.method === "GET") r = { ok: true, ...(await svc.consultar({ ref: q("ref") })) };
