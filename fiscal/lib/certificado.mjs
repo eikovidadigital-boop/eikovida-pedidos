@@ -4,14 +4,28 @@
 import forge from "node-forge";
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
 
+function abrirP12(asn1, senha) {
+  try { return { p12: forge.pkcs12.pkcs12FromAsn1(asn1, senha) }; }
+  catch (e) { return { erro: e }; }
+}
 export function lerPfx(pfxBase64, senha) {
-  let p12;
+  let asn1;
   try {
-    const der = forge.util.decode64(pfxBase64);
-    p12 = forge.pkcs12.pkcs12FromAsn1(forge.asn1.fromDer(der), String(senha || ""));
+    const der = forge.util.decode64(String(pfxBase64 || ""));
+    if (!der || der.charCodeAt(0) !== 0x30) throw new Error("nao-der");
+    asn1 = forge.asn1.fromDer(der, false);
   } catch (e) {
-    throw new Error("Não consegui abrir o certificado: senha errada ou arquivo inválido (precisa ser .pfx/.p12 do tipo A1)");
+    throw new Error("Este arquivo não é um certificado A1. Escolha o arquivo .pfx (ou .p12) que a certificadora entregou — não serve .cer, .crt, .zip nem print.");
   }
+  const s = String(senha == null ? "" : senha);
+  let r = abrirP12(asn1, s);
+  // senha copiada com espaco ou quebra de linha no fim
+  if (r.erro && s !== s.trim()) r = abrirP12(asn1, s.trim());
+  if (r.erro) {
+    if (/MAC|password/i.test(r.erro.message || "")) throw new Error("A senha do certificado não confere. Confira maiúsculas e minúsculas e se é a senha DESTE arquivo (cada certificado tem a sua).");
+    throw new Error("Não consegui abrir o certificado (" + String(r.erro.message || "formato não suportado").slice(0, 120) + ").");
+  }
+  const p12 = r.p12;
   const chaves = [
     ...(p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[forge.pki.oids.pkcs8ShroudedKeyBag] || []),
     ...(p12.getBags({ bagType: forge.pki.oids.keyBag })[forge.pki.oids.keyBag] || []),
