@@ -1,7 +1,7 @@
 // Regras do emissor: certificado, emitente, numeracao e o ciclo de vida de cada nota.
 import { lerPfx, resumoCert, cifrar, decifrar } from "./certificado.mjs";
 import { montarNFe, nfeAssinada, montarEvento, eventoAssinado, montarInutilizacao, inutilizacaoAssinada, CUF } from "./nfe.mjs";
-import { chamar, urlServico, msgAutorizacao, msgConsulta, msgStatus, msgEvento, lerProtocolo, lerEvento, nfeProc, procEvento } from "./sefaz.mjs";
+import { chamar, urlServico, msgAutorizacao, msgConsulta, msgStatus, msgEvento, lerProtocolo, lerEvento, nfeProc, procEvento, desentidade } from "./sefaz.mjs";
 import { comTrava } from "./armazem.mjs";
 import { tag, bloco } from "./xml.mjs";
 import { zipSync, strToU8 } from "fflate";
@@ -57,6 +57,9 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
       crt: String(d.crt || "1"), logradouro: String(d.logradouro || "").trim(), numero: String(d.numero || "").trim() || "S/N",
       complemento: String(d.complemento || "").trim(), bairro: String(d.bairro || "").trim(), cMun: so(d.cMun),
       xMun: String(d.xMun || "").trim(), uf: String(d.uf || "").toUpperCase(), cep: so(d.cep), fone: so(d.fone),
+      email: String(d.email || "").trim().slice(0, 60),
+      rtCnpj: so(d.rtCnpj), rtContato: String(d.rtContato || "").trim().slice(0, 60),
+      rtEmail: String(d.rtEmail || "").trim().slice(0, 60), rtFone: so(d.rtFone),
     };
     const faltam = [];
     if (e.cnpj.length !== 14) faltam.push("CNPJ");
@@ -69,6 +72,10 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     if (!CUF[e.uf]) faltam.push("UF");
     if (e.cep.length !== 8) faltam.push("CEP");
     if (!["1", "2", "3"].includes(e.crt)) faltam.push("regime");
+    if (!/^\S+@\S+\.\S+$/.test(e.email)) faltam.push("e-mail");
+    if (e.fone.length < 10) faltam.push("telefone com DDD");
+    if (e.rtCnpj && e.rtCnpj.length !== 14) faltam.push("CNPJ do responsável técnico (14 dígitos ou em branco)");
+    if (e.rtEmail && !/^\S+@\S+\.\S+$/.test(e.rtEmail)) faltam.push("e-mail do responsável técnico");
     if (faltam.length) throw erroUsuario("Falta: " + faltam.join(", "));
     try { const c = await cert(); if (c.cnpj.slice(0, 8) !== e.cnpj.slice(0, 8)) throw erroUsuario("CNPJ diferente do certificado (" + c.cnpj + ")"); }
     catch (x) { if (x.usuario && /diferente/.test(x.message)) throw x; }
@@ -128,16 +135,16 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     if (AUTORIZADA.includes(cProt) || (AUTORIZADA.includes(cStat) && prot)) {
       const assinada = await arm.getText("xml/" + amb + "/" + rec.chave + "-assinada.xml");
       if (assinada) await arm.setText("xml/" + amb + "/" + rec.chave + "-nfe.xml", nfeProc(assinada, prot));
-      Object.assign(rec, { status: "autorizado", cStat: cProt || cStat, xMotivo: tag(inf, "xMotivo"), nProt: tag(inf, "nProt"), dhRecbto: tag(inf, "dhRecbto") });
+      Object.assign(rec, { status: "autorizado", cStat: cProt || cStat, xMotivo: desentidade(tag(inf, "xMotivo")), nProt: tag(inf, "nProt"), dhRecbto: tag(inf, "dhRecbto") });
     } else if (CANCELADA.includes(cStat)) {
-      Object.assign(rec, { status: "cancelado", cStat, xMotivo: tag(resp, "xMotivo") });
+      Object.assign(rec, { status: "cancelado", cStat, xMotivo: desentidade(tag(resp, "xMotivo")) });
       if (prot && !rec.nProt) rec.nProt = tag(inf, "nProt");
     } else if (DENEGADA.includes(cStat) || DENEGADA.includes(cProt)) {
-      Object.assign(rec, { status: "denegado", cStat: cProt || cStat, xMotivo: tag(inf, "xMotivo") || tag(resp, "xMotivo") });
+      Object.assign(rec, { status: "denegado", cStat: cProt || cStat, xMotivo: desentidade(tag(inf, "xMotivo") || tag(resp, "xMotivo")) });
     } else if (cStat === "217") {
       Object.assign(rec, { status: "rejeitada", cStat, xMotivo: "A nota não chegou à SEFAZ. Pode emitir de novo (mesmo número)." });
     } else {
-      Object.assign(rec, { status: rec.status === "enviando" ? "incerto" : rec.status, cStat, xMotivo: tag(resp, "xMotivo") });
+      Object.assign(rec, { status: rec.status === "enviando" ? "incerto" : rec.status, cStat, xMotivo: desentidade(tag(resp, "xMotivo")) });
     }
     return gravar(amb, rec);
   }
@@ -273,7 +280,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     const inu = montarInutilizacao({ uf: em.uf, cnpj: em.cnpj, ambiente: amb, serie: s, ini: a, fim: b, justificativa: j, quando: agora() });
     const xml = inutilizacaoAssinada(inu, c);
     const resp = await enviar(em.uf, amb, "inut", xml, c);
-    const cStat = tag(resp, "cStat"), xMotivo = tag(resp, "xMotivo");
+    const cStat = tag(resp, "cStat"), xMotivo = desentidade(tag(resp, "xMotivo"));
     if (cStat === "102") {
       await arm.setText("xml/" + amb + "/inut-" + s + "-" + a + "-" + b + ".xml", '<?xml version="1.0" encoding="UTF-8"?><procInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">' + xml + bloco(resp, "retInutNFe").replace(/<(\/?)\w+:/g, "<$1") + "</procInutNFe>");
       const n = await numeracao();
@@ -305,7 +312,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     if (sefaz && certificado && em) {
       try {
         const resp = await enviar(em.uf, amb, "stat", msgStatus(CUF[em.uf], tpAmb(amb)), await cert());
-        out.sefaz = { cStat: tag(resp, "cStat"), xMotivo: tag(resp, "xMotivo") };
+        out.sefaz = { cStat: tag(resp, "cStat"), xMotivo: desentidade(tag(resp, "xMotivo")) };
       } catch (e) { out.sefaz = { erro: e.message }; }
     }
     return out;

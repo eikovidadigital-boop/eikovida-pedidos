@@ -101,6 +101,18 @@ function ibsCbs(it, base) {
 }
 
 // nota = objeto montado pelo app (mesmos nomes de campo do nfe.js)
+// responsavel tecnico: o informado no cadastro ou, em branco, a propria empresa emitente
+export function respTecnico(em) {
+  const cnpj = so(em.rtCnpj).length === 14 ? so(em.rtCnpj) : so(em.cnpj);
+  const contato = limpo(em.rtContato || em.razao || "", 60);
+  const email = String(em.rtEmail || em.email || "").trim().slice(0, 60);
+  let fone = so(em.rtFone || em.fone);
+  if (!/^\S+@\S+\.\S+$/.test(email) || email.length < 6) throw falha("Falta o e-mail da empresa (usado como responsável técnico da nota) em Menu › Nota Fiscal › Empresa emitente");
+  if (fone.length < 6 || fone.length > 14) throw falha("Falta o telefone da empresa (usado como responsável técnico da nota) em Menu › Nota Fiscal › Empresa emitente");
+  if (contato.length < 2) throw falha("Falta o nome de contato do responsável técnico");
+  return { cnpj, contato, email, fone };
+}
+
 export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = new Date(), cNF }) {
   const em = emitente || {};
   const uf = String(em.uf || "").toUpperCase();
@@ -221,7 +233,10 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
 
   const infAdic = nota.informacoes_adicionais_contribuinte ? g("infAdic", t("infCpl", limpo(nota.informacoes_adicionais_contribuinte, 5000))) : "";
 
-  const infNFe = '<infNFe versao="4.00" Id="' + id + '">' + g("ide", ide) + g("emit", emit) + g("dest", dest) + det + total + transp + cobr + pag + infAdic + "</infNFe>";
+  // responsavel tecnico (quem fez o sistema emissor): varias SEFAZ exigem (rejeicao 972)
+  const rt = respTecnico(em);
+  const infRespTec = g("infRespTec", t("CNPJ", rt.cnpj) + t("xContato", rt.contato) + t("email", rt.email) + t("fone", rt.fone));
+  const infNFe = '<infNFe versao="4.00" Id="' + id + '">' + g("ide", ide) + g("emit", emit) + g("dest", dest) + det + total + transp + cobr + pag + infAdic + infRespTec + "</infNFe>";
   return { infNFe, chave, id, vNF, cNF: cnf, dhEmi: dataHora(uf, quando) };
 }
 

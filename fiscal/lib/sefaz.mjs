@@ -78,12 +78,19 @@ export const msgEvento = (eventoXml, idLote) =>
   '<envEvento xmlns="' + NS_NFE + '" versao="1.00"><idLote>' + idLote + "</idLote>" + eventoXml + "</envEvento>";
 
 // ---- leitura das respostas ----
+// a SEFAZ manda acentos como entidade XML (Rejei&#xE7;&#xE3;o): devolve o texto legivel
+export function desentidade(v) {
+  return String(v || "")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d)))
+    .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+}
 export function lerProtocolo(resp) {
   const prot = bloco(resp, "protNFe");
   const inf = prot ? tag(prot, "infProt") : "";
   return {
-    cStatLote: tag(resp, "cStat"), xMotivoLote: tag(resp, "xMotivo"),
-    prot, cStat: inf ? tag(inf, "cStat") : "", xMotivo: inf ? tag(inf, "xMotivo") : "",
+    cStatLote: tag(resp, "cStat"), xMotivoLote: desentidade(tag(resp, "xMotivo")),
+    prot, cStat: inf ? tag(inf, "cStat") : "", xMotivo: inf ? desentidade(tag(inf, "xMotivo")) : "",
     nProt: inf ? tag(inf, "nProt") : "", dhRecbto: inf ? tag(inf, "dhRecbto") : "", chave: inf ? tag(inf, "chNFe") : "",
   };
 }
@@ -91,8 +98,8 @@ export function lerEvento(resp) {
   const ret = bloco(resp, "retEvento");
   const inf = ret ? tag(ret, "infEvento") : "";
   return {
-    cStatLote: tag(resp, "cStat"), xMotivoLote: tag(resp, "xMotivo"), ret,
-    cStat: inf ? tag(inf, "cStat") : "", xMotivo: inf ? tag(inf, "xMotivo") : "", nProt: inf ? tag(inf, "nProt") : "",
+    cStatLote: tag(resp, "cStat"), xMotivoLote: desentidade(tag(resp, "xMotivo")), ret,
+    cStat: inf ? tag(inf, "cStat") : "", xMotivo: inf ? desentidade(tag(inf, "xMotivo")) : "", nProt: inf ? tag(inf, "nProt") : "",
     dhRegEvento: inf ? tag(inf, "dhRegEvento") : "",
   };
 }

@@ -112,6 +112,13 @@ function cnpjOk(c) {
 const cent = (v) => Math.round((Number(v) || 0) * 100 + 1e-7) / 100;
 function unidadeDe(p) { const u = String((p && p.embalagem) || "UN").split("/")[0].replace(/[^A-Za-z]/g, "").toUpperCase(); return (u || "UN").slice(0, 6); }
 function gtinOk(g) { g = soDig(g); return [8, 12, 13, 14].includes(g.length) ? g : ""; }
+// confere o digito verificador do codigo de barras (EAN/GTIN): a SEFAZ recusa codigo errado (rejeicao 611)
+function gtinDvOk(g) {
+  g = soDig(g); if (![8, 12, 13, 14].includes(g.length)) return false;
+  const d = g.split("").map(Number), dv = d.pop(); let soma = 0;
+  d.reverse().forEach((x, i) => { soma += x * (i % 2 ? 1 : 3); });
+  return (10 - (soma % 10)) % 10 === dv;
+}
 function formaPagamento(o) {
   const f = String(o.forma || ""), c = String(o.cond || "");
   if (/esp[eé]cie|dinheiro/i.test(c)) return { cod: "01" };
@@ -240,7 +247,8 @@ function montarNota(o) {
       it.ibscbs = { cst: cfg.ibsCst, cClassTrib: cfg.cClassTrib, pIBSUF: Number(cfg.pIBSUF), pIBSMun: Number(cfg.pIBSMun), pCBS: Number(cfg.pCBS) };
     }
     const gt = gtinOk(p.codbarras);
-    if (gt) it.codigo_barras_comercial = gt;
+    if (gt && !gtinDvOk(gt)) erros.push("Código de barras errado no produto " + nome + " (" + gt + "): o último dígito não confere. Corrija pela etiqueta do produto em Produtos ou apague o código.");
+    else if (gt) it.codigo_barras_comercial = gt;
     if (soDig(p.cest).length === 7) it.cest = soDig(p.cest);
     else if (st) avisos.push("Produto com ICMS por ST sem CEST: " + nome);
     items.push(it);
@@ -375,6 +383,24 @@ async function abrirNFe(id) {
   desenharNFe(id);
 }
 
+// texto da SEFAZ chega com acento em codigo (Rejei&#xE7;&#xE3;o)
+function desEnt(v) {
+  return String(v || "").replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(Number(d))).replace(/&amp;/g, "&");
+}
+// explicacao em linguagem simples das rejeicoes mais comuns
+function dicaRejeicao(msg) {
+  const c = (String(msg || "").match(/SEFAZ (\d{3})/) || [])[1];
+  return ({
+    "232": "Pela SEFAZ, este cliente tem inscrição estadual ativa. Abra o cadastro do cliente, preencha a IE (não marque isento) e emita de novo.",
+    "233": "A IE do cliente não confere com o cadastro da SEFAZ. Confira o número no cadastro do cliente.",
+    "234": "A IE do cliente não está vinculada a este CNPJ na SEFAZ. Confira o número no cadastro do cliente.",
+    "611": "Um produto está com o código de barras errado (o número do item aparece na mensagem). Corrija o código em Produtos pela etiqueta do produto.",
+    "972": "Falta o responsável técnico da nota: preencha e-mail e telefone em Menu › Nota Fiscal › Empresa emitente e salve.",
+    "778": "Algum produto está sem NCM válido. Confira o NCM em Menu › Nota Fiscal › Produtos fiscais.",
+  })[c] || "";
+}
+
 function desenharNFe(id) {
   const el = document.getElementById("nfeCorpo"); if (!el) return;
   const o = pedidos.find((x) => x.id === id); if (!o) return;
@@ -405,11 +431,12 @@ function desenharNFe(id) {
   }
   if (n && n.status === "denegado") {
     h += `<div class="card" style="border:2px solid #d33;background:#fff5f5"><b style="color:#d33">Uso denegado pela SEFAZ</b>
-      <div style="font-size:13px;margin-top:6px">${esc(n.mensagem || "")}</div><div style="font-size:12px;margin-top:6px">Há irregularidade cadastral do emitente ou do cliente na SEFAZ. Fale com o contador antes de emitir de novo.</div></div>`;
+      <div style="font-size:13px;margin-top:6px">${esc(desEnt(n.mensagem))}</div><div style="font-size:12px;margin-top:6px">${/destinat/i.test(desEnt(n.mensagem)) ? "A SEFAZ aponta irregularidade na inscrição estadual do <b>cliente</b> (IE suspensa, baixada ou inapta). O número desta nota fica registrado como denegado. Não fature para este cliente até ele regularizar; confirme a situação com o contador." : "Há irregularidade cadastral do emitente ou do cliente na SEFAZ. Fale com o contador antes de emitir de novo."}</div></div>`;
   }
   if (n && n.status === "rejeitada") {
     h += `<div class="card" style="border:2px solid #d33;background:#fff5f5"><b style="color:#d33">A SEFAZ não autorizou a última tentativa</b>
-      <div style="font-size:13px;margin-top:6px;white-space:pre-wrap">${esc(n.mensagem || "")}</div>
+      <div style="font-size:13px;margin-top:6px;white-space:pre-wrap">${esc(desEnt(n.mensagem))}</div>
+      ${dicaRejeicao(n.mensagem) ? `<div style="font-size:13px;margin-top:6px"><b>O que fazer:</b> ${esc(dicaRejeicao(n.mensagem))}</div>` : ""}
       <div style="font-size:12px;color:#555;margin-top:6px">Corrija o que a mensagem pede e emita de novo — sai com o mesmo número (nº ${esc(n.numero || "")}).</div></div>`;
   }
 
@@ -494,6 +521,7 @@ async function emitirNFe(id) {
     salvarNFePedido(id, { ref, status: "incerto", erro: e.message }, amb);
   }
   nfeOcupado = false;
+  try { await nfeAtualizarStatus(); } catch (e) {} // proximo numero na tela fica certo
   render(); desenharNFe(id);
 }
 
@@ -631,7 +659,7 @@ function viewFiscal() {
     <div style="font-size:11px;color:#777;margin-top:4px">"Gerar" cria uma senha forte e copia: cole no Netlify na variável NFE_CHAVE.</div>
     <div class="row" style="margin-top:8px"><button class="btn btn-v btn-sm" style="flex:1" onclick="salvarConexaoFiscal()">Salvar e conectar</button>
     ${conectado ? `<button class="btn btn-g btn-sm" style="flex:1" onclick="testarSefaz()">Testar SEFAZ</button>` : ""}</div>
-    <div id="nfeConexao" style="margin-top:10px;font-size:13px">${conectado ? faixaAmbiente(st.ambiente) + (st.sefaz ? (st.sefaz.erro ? `<b style="color:#d33">SEFAZ: ${esc(st.sefaz.erro)}</b>` : `SEFAZ: <b>${esc(st.sefaz.cStat)} — ${esc(st.sefaz.xMotivo)}</b>`) : "") : ""}</div>
+    <div id="nfeConexao" style="margin-top:10px;font-size:13px">${conectado ? faixaAmbiente(st.ambiente) + (st.sefaz ? (st.sefaz.erro ? `<b style="color:#d33">SEFAZ: ${esc(st.sefaz.erro)}</b>` : `SEFAZ: <b>${esc(st.sefaz.cStat)} — ${esc(desEnt(st.sefaz.xMotivo))}</b>`) : "") : ""}</div>
   </div>`;
   if (!conectado) {
     return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}<div class="card" style="font-size:13px;color:#555">Depois de conectar aparecem: certificado digital, dados da empresa, numeração, regras fiscais e NCM dos produtos.</div>`;
@@ -670,6 +698,14 @@ function viewFiscal() {
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">Cidade</label><input class="inp" id="emCidadeF" value="${esc(e.xMun || "")}"/></div>
     <div><label class="lb">UF</label><select class="inp" id="emUfF"><option value="">—</option>${UFS.map((u) => `<option ${e.uf === u ? "selected" : ""}>${u}</option>`).join("")}</select></div></div>
     <label class="lb" style="margin-top:8px;display:block">Código IBGE do município (preenche sozinho)</label><input class="inp" id="emIbgeF" inputmode="numeric" value="${esc(e.cMun || "")}"/>
+    <label class="lb" style="margin-top:8px;display:block">E-mail da empresa</label><input class="inp" id="emEmailF" type="email" value="${esc(e.email || "")}" placeholder="vai na nota como contato do responsável técnico"/>
+    <details style="margin-top:10px"><summary style="font-size:13px;font-weight:700;cursor:pointer">Responsável técnico pelo sistema (opcional)</summary>
+      <div style="font-size:12px;color:#555;margin:6px 0">A SEFAZ pede na nota quem fez o sistema emissor. Em branco, vai a própria empresa (CNPJ, razão social, e-mail e telefone acima). Se quiser, coloque a empresa que desenvolveu o sistema.</div>
+      <div class="fgrid"><div><label class="lb">CNPJ</label><input class="inp" id="emRtCnpjF" inputmode="numeric" value="${esc(e.rtCnpj || "")}"/></div>
+      <div><label class="lb">Contato</label><input class="inp" id="emRtContF" value="${esc(e.rtContato || "")}"/></div></div>
+      <div class="fgrid" style="margin-top:8px"><div><label class="lb">E-mail</label><input class="inp" id="emRtEmailF" type="email" value="${esc(e.rtEmail || "")}"/></div>
+      <div><label class="lb">Telefone</label><input class="inp" id="emRtFoneF" inputmode="tel" value="${esc(e.rtFone || "")}"/></div></div>
+    </details>
     <div style="font-size:11px;color:#555;margin-top:6px">Regime normal: a nota sai com ICMS, PIS/COFINS e IBS/CBS calculados pelas regras fiscais abaixo (Lucro Presumido ou Real).</div>
     <button class="btn btn-v btn-sm" style="width:100%;margin-top:10px" onclick="salvarEmitenteFiscal()">Salvar empresa emitente</button>
   </div>`;
@@ -844,7 +880,7 @@ async function buscarEmitenteCnpj() {
       ie: soDig(val("emIeF")), crt: d.opcao_pelo_simples === false ? "" : "1",
       logradouro: [d.descricao_tipo_de_logradouro, d.logradouro].filter(Boolean).join(" "), numero: d.numero || "", complemento: d.complemento || "",
       bairro: d.bairro || "", xMun: d.municipio || "", uf: d.uf || "", cep: soDig(d.cep), cMun: String(d.codigo_municipio_ibge || ""),
-      fone: soDig(d.ddd_telefone_1 || ""),
+      fone: soDig(d.ddd_telefone_1 || ""), email: String(d.email || (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.email) || "").toLowerCase(),
     });
     if (d.opcao_pelo_simples === false) toast("Atenção: a Receita indica que a empresa NÃO é do Simples Nacional");
     else toast("Dados preenchidos ✓ — confira e salve");
@@ -856,6 +892,7 @@ async function salvarEmitenteFiscal() {
     cnpj: soDig(val("emCnpjF")), razao: val("emRazaoF"), fantasia: val("emFantF"), ie: soDig(val("emIeF")), crt: val("emCrtF"),
     fone: soDig(val("emFoneF")), cep: soDig(val("emCepF")), numero: val("emNumF"), logradouro: val("emRuaF"), complemento: val("emComplF"),
     bairro: val("emBairroF"), xMun: val("emCidadeF"), uf: val("emUfF"), cMun: soDig(val("emIbgeF")),
+    email: val("emEmailF"), rtCnpj: soDig(val("emRtCnpjF")), rtContato: val("emRtContF"), rtEmail: val("emRtEmailF"), rtFone: soDig(val("emRtFoneF")),
   };
   if (d.cMun.length !== 7 && d.xMun && d.uf) { try { d.cMun = await codigoIbge(d.xMun, d.uf); } catch (e) {} }
   try {
