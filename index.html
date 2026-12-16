@@ -359,12 +359,17 @@ function fotoChain(p){
   if(p&&p.imagem)cadeia.push(p.imagem);
   return cadeia;
 }
+// fotos que nao abriram nesta sessao (sem internet e sem copia no aparelho):
+// nao tenta de novo a cada letra digitada na busca, o que deixava a tela lenta sem sinal
+const fotoRuim=new Set();
+window.addEventListener("online",()=>fotoRuim.clear());
 function thumbFoto(p){
-  const cadeia=fotoChain(p);
+  const cadeia=fotoChain(p).filter(u=>!fotoRuim.has(u));
   if(!cadeia.length)return "\ud83d\udce6";
   return `<img src="${esc(cadeia[0])}" data-resto="${esc(cadeia.slice(1).join("|"))}" onerror="galErr(this)" loading="lazy" alt=""/>`;
 }
 function galErr(img){
+  const atual=img.getAttribute("src");if(atual)fotoRuim.add(atual);
   const resto=(img.getAttribute("data-resto")||"").split("|").filter(Boolean);
   if(resto.length){img.setAttribute("data-resto",resto.slice(1).join("|"));img.src=resto[0];}
   else{img.style.display="none";const pai=img.parentNode;if(pai)pai.innerHTML="\ud83d\udce6";}
@@ -529,17 +534,20 @@ async function entrar(){
   lmsg("Verificando…");
   if(navigator.onLine)await aguardarAcesso(9000);
   let v=null;
-  try{
-    if(navigator.onLine){
-      const s=await db.ref("vendedores").once("value");
+  // com sinal fraco a nuvem pode não responder: depois de 10 s confere com a cópia deste aparelho
+  let semNuvem=!navigator.onLine;
+  if(!semNuvem){
+    try{
+      const s=await comTempo(db.ref("vendedores").once("value"),10000);
       const arr=toArr(s.val());
       equipe=arr;LS.set("equipe",arr);
       v=arr.find(x=>padCod(x.codigo)===cod);
-    }else{
-      v=(LS.get("equipe",[])||[]).find(x=>padCod(x.codigo)===cod);
-      if(!v){lmsg("Sem internet e esse código nunca entrou neste aparelho","erro");return;}
-    }
-  }catch(e){lmsg("Erro ao verificar. Tente de novo.","erro");return;}
+    }catch(e){semNuvem=true;}
+  }
+  if(semNuvem){
+    v=(LS.get("equipe",[])||[]).find(x=>padCod(x.codigo)===cod);
+    if(!v){lmsg("Sem internet e esse código nunca entrou neste aparelho","erro");return;}
+  }
   if(!v){lmsg("Código não encontrado. Use 'Ativar meu cadastro'.","erro");return;}
   if(v.ativo===false){lmsg("Este vendedor está desativado. Fale com o administrador.","erro");return;}
   if(!v.senha){
@@ -667,7 +675,9 @@ function iniciar(){
   equipe=LS.get("equipe",[]);
   pedidosRemoto=LS.get("pedidos",[]);
   filaPendentes=LS.get("fila",[]);
+  clientes=comPendentes("clientes",clientes);
   reconstruirPedidos();
+  restaurarRascunho();
   // 2) status de rede
   atualizarStatusRede();
   window.addEventListener("online",aoVoltarOnline);
@@ -676,6 +686,8 @@ function iniciar(){
   conectarFirebase();
   // 4) se já tem internet, envia o que estiver na fila
   setTimeout(()=>processarFila(false),1500);
+  // 5) fotos para usar sem internet
+  setTimeout(fotosAutomatico,15000);
   irPara(viewAtual);
 }
 function conectarFirebase(){
@@ -687,10 +699,10 @@ function conectarFirebase(){
     if(viewAtual==="sync")render();
   });
   db.ref("produtos").on("value",s=>{const a=toArr(s.val());if(a.length===0){if(produtos.length===0&&navigator.onLine)semear();return;}produtos=a;LS.set("produtos",a);reRender(["produtos","novo"]);});
-  db.ref("clientes").on("value",s=>{const a=toArr(s.val());if(a.length===0&&clientes.length>0)return;clientes=a;LS.set("clientes",a);_cliIdx=null;pedidos.forEach(p=>{p._cidade=undefined;p._categoria=undefined;});reRender(["clientes","novo","central"]);});
+  db.ref("clientes").on("value",s=>{const a=toArr(s.val());if(a.length===0&&clientes.length>0)return;clientes=comPendentes("clientes",a);LS.set("clientes",a);_cliIdx=null;pedidos.forEach(p=>{p._cidade=undefined;p._categoria=undefined;});reRender(["clientes","novo","central"]);});
   db.ref("categorias_cliente").on("value",s=>{const a=toArr(s.val());if(a.length===0&&catCliente.length>0)return;catCliente=a;LS.set("catCliente",a);reRender(["clientes"]);});
   db.ref("categorias_produto").on("value",s=>{const a=toArr(s.val());if(a.length===0&&catProduto.length>0)return;catProduto=a;LS.set("catProduto",a);reRender(["produtos","novo","catprod"]);});
-  db.ref("tabelas").on("value",s=>{const a=toArr(s.val());if(a.length===0&&tabelas.length>0)return;tabelas=a;LS.set("tabelas",a);reRender(["tabelas"]);if(viewAtual==="novo"&&subAbaPedido==="cab")render();});
+  db.ref("tabelas").on("value",s=>{const a=toArr(s.val());if(a.length===0&&tabelas.length>0)return;tabelas=a;LS.set("tabelas",a);reRender(["tabelas"]);if(subAbaPedido==="cab")reRender(["novo"]);});
   db.ref("representadas").on("value",s=>{repres=toArr(s.val());LS.set("representadas",repres);reRender(["representadas","produtos","novo","convites"]);});
   db.ref("transportadoras").on("value",s=>{const a=toArr(s.val());if(a.length===0&&transportadoras.length>0)return;transportadoras=a;LS.set("transportadoras",a);reRender(["transportadoras","novo"]);});
   db.ref("agenda").on("value",s=>{const a=toArr(s.val());if(a.length===0&&agenda.length>0)return;agenda=a;LS.set("agenda",a);reRender(["agenda","home"]);});
@@ -715,7 +727,52 @@ function conectarFirebase(){
     }
   });
 }
-function reRender(views){if(views.includes(viewAtual))render();}
+// dado novo da nuvem (ex.: o sinal voltou) não redesenha a tela enquanto se digita:
+// redesenhar tirava o cursor do campo e fechava o teclado no meio do pedido
+let renderAdiado=false;
+function digitando(){const a=document.activeElement;return !!(a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)&&a.closest&&a.closest("#conteudo"));}
+function reRender(views){if(!views.includes(viewAtual))return;if(digitando()){renderAdiado=true;return;}render();}
+document.addEventListener("focusout",()=>{if(renderAdiado)setTimeout(()=>{if(renderAdiado&&!digitando()){renderAdiado=false;render();}},400);},true);
+// registros novos ainda guardados no aparelho continuam na lista até a nuvem confirmar
+function comPendentes(col,arr){
+  const a=Array.isArray(arr)?arr:[];const ids=new Set(a.map(x=>x.id));
+  (filaPendentes||[]).forEach(f=>{
+    if(f.col!==col||!f.data)return;
+    if(ehRegistroNovo(f)){const k=f.key||f.tempId;if(k&&!ids.has(k)){a.push({id:k,...f.data});ids.add(k);}}
+    else if(f.op==="update"&&f.id){const x=a.find(y=>y.id===f.id);if(x)Object.assign(x,f.data);}
+  });
+  return a;
+}
+
+/* ====== PEDIDO EM ANDAMENTO GUARDADO NO APARELHO ======
+   O celular fecha o app sozinho (ao abrir o WhatsApp, a câmera, ou com pouca memória).
+   Sem internet o pedido que estava sendo digitado se perdia. Agora cada alteração fica
+   guardada e volta quando o app abre de novo, até o pedido ser salvo ou cancelado. */
+function salvarRascunho(){
+  try{
+    const vazio=!Object.keys(carrinho).length&&!clienteSel&&!editandoPedido;
+    if(vazio){localStorage.removeItem("eiko_rascunho");return;}
+    LS.set("rascunho",{vend:vendedorCodigo,quando:Date.now(),carrinho,ped,clienteSel,editandoPedido,
+      subAbaPedido,itemEditando,itemQtd,itemPreco,itemDesc,itemBase});
+  }catch(e){}
+}
+function restaurarRascunho(){
+  const r=LS.get("rascunho",null);
+  if(!r||String(r.vend||"")!==String(vendedorCodigo||""))return;
+  if(Date.now()-(Number(r.quando)||0)>30*86400000){try{localStorage.removeItem("eiko_rascunho");}catch(e){}return;}
+  carrinho=(r.carrinho&&typeof r.carrinho==="object")?r.carrinho:{};
+  if(r.ped&&typeof r.ped==="object")ped={...ped,...r.ped};
+  clienteSel=r.clienteSel||"";
+  editandoPedido=r.editandoPedido||null;
+  subAbaPedido=r.subAbaPedido==="itens"?"itens":"cab";
+  if(r.itemEditando&&produtos.some(p=>p.id===r.itemEditando)){
+    itemEditando=r.itemEditando;itemQtd=r.itemQtd||"";itemPreco=Number(r.itemPreco)||0;itemDesc=Number(r.itemDesc)||0;itemBase=Number(r.itemBase)||0;
+  }
+  if(Object.keys(carrinho).length||clienteSel||editandoPedido)
+    setTimeout(()=>toast(viewAtual==="novo"?"Pedido em andamento recuperado ✓":"Você tem um pedido em andamento: abra Novo Pedido"),600);
+}
+document.addEventListener("visibilitychange",()=>{if(document.hidden)salvarRascunho();});
+window.addEventListener("pagehide",salvarRascunho);
 function reconstruirPedidos(){
   // so as entradas SEM "op" sao pedidos novos aguardando envio.
   // as com op:"update" sao alteracoes de pedido ja existente e nao podem
@@ -919,10 +976,12 @@ async function listaDeFotos(){
   representadas().forEach(r=>{const s=slugRep(r);if(s)urls.add("logos/"+s+".png");});
   return [...urls];
 }
+let fotosSilencioso=false;
 async function guardarFotos(forcar,silencioso){
   if(!navigator.onLine){if(!silencioso)toast("Conecte-se à internet para baixar as fotos");return;}
   if(!sw()){if(!silencioso)toast("Recurso indisponível neste aparelho");return;}
   if(fotosBaixando)return;
+  fotosSilencioso=!!silencioso;
   const urls=await listaDeFotos();
   if(!urls.length){if(!silencioso)toast("Nenhuma foto encontrada");return;}
   fotosBaixando=true;fotosProg=0;
@@ -938,11 +997,21 @@ async function guardarFotos(forcar,silencioso){
       fotosBaixando=false;fotosProg=100;
       fotosEstado={qtd:d.ok,total:d.total,quando:Date.now()};
       LS.set("fotosEstado",fotosEstado);
-      toast(d.ok+" foto(s) dispon\u00edveis sem internet \u2713");
-      render();
+      if(!fotosSilencioso)toast(d.ok+" foto(s) dispon\u00edveis sem internet \u2713");
+      fotosSilencioso=false;
+      reRender(["sync"]);
     }
   });
 })();
+// com internet, guarda sozinho (uma vez por dia) as fotos que ainda não estão no aparelho
+function fotosAutomatico(){
+  try{
+    if(!navigator.onLine||fotosBaixando)return;
+    if(navigator.connection&&navigator.connection.saveData)return;
+    if(Date.now()-(Number(fotosEstado.quando)||0)<86400000)return;
+    guardarFotos(false,true);
+  }catch(e){}
+}
 function fotosResumo(){
   if(!fotosEstado.quando)return "As fotos ainda n\u00e3o foram baixadas para uso sem internet.";
   const dias=Math.floor((Date.now()-fotosEstado.quando)/86400000);
@@ -2860,7 +2929,7 @@ function atualizarStatusRede(){
   online=navigator.onLine;
   const live=document.querySelector(".live");
   if(live)live.innerHTML=online?'<span class="dot"></span> Online':'<span class="dot" style="background:#ef4444"></span> Offline';
-  if(["home","sync"].includes(viewAtual))render();
+  reRender(["home","sync"]);
 }
 function aoVoltarOnline(){atualizarStatusRede();processarFila(false);}
 let autoSyncTimer=null, ultimaSync=0;
@@ -3058,6 +3127,7 @@ function render(){
     c.innerHTML=`<button class="voltar" onclick="irPara('home')">← Início</button>`+c.innerHTML;
   }
   try{localStorage.setItem("eiko_view",viewAtual);}catch(e){}
+  salvarRascunho();
 }
 
 /* ====== NOVO PEDIDO ====== */
@@ -3094,6 +3164,7 @@ function upd(campo,valor){
     ped.tabela="";
   }
   ped[campo]=valor;
+  salvarRascunho();
   // ao trocar a tabela, recalcula o preço de todos os itens já no carrinho
   if(campo==="tabela"){
     Object.keys(carrinho).forEach(id=>{
@@ -3391,6 +3462,7 @@ function viewEditarItem(){
   `;
 }
 function calcItem(){
+  salvarRascunho();
   const t=(parseFloat(itemQtd)||0)*(parseFloat(itemPreco)||0);
   const el=document.getElementById("itTotal"); if(el) el.textContent=brl(t);
   const inf=document.getElementById("itInfo"); if(inf) inf.innerHTML=infoPrecoItem();
@@ -4895,21 +4967,22 @@ function salvarCli(){
     complemento:val("cCompl"),cidade:val("cCidade"),uf:val("cUf"),obs:val("cObs")};
   if(!o.nome){toast("Informe o nome");return;}
   if(!editCli){o.vendedorCodigo=vendedorCodigo||"";o.vendedorNome=vendedor||"";o.criadoEm=new Date().toISOString();}
-  if(nuvemOk()){
-    if(editCli){db.ref("clientes/"+editCli.id).update(o);}else db.ref("clientes").push(o);
+  // sempre pela fila do aparelho: só sai dela quando a nuvem confirma (com sinal fraco não se perde)
+  if(editCli){
+    const i=clientes.findIndex(c=>c.id===editCli.id);if(i>=0)clientes[i]={...clientes[i],...o};
+    const pend=filaPendentes.find(f=>f.col==="clientes"&&ehRegistroNovo(f)&&(f.key===editCli.id||f.tempId===editCli.id));
+    if(pend){pend.data={...pend.data,...o};pend.rev=(pend.rev||0)+1;}
+    else filaPendentes.push({col:"clientes",op:"update",id:editCli.id,data:o});
   }else{
-    if(editCli){
-      const i=clientes.findIndex(c=>c.id===editCli.id);if(i>=0)clientes[i]={...clientes[i],...o};
-      filaPendentes.push({col:"clientes",op:"update",id:editCli.id,data:o});
-    }else{
-      const tempId=db.ref("clientes").push().key;
-      clientes.push({id:tempId,...o});
-      filaPendentes.push({col:"clientes",op:"push",data:o,tempId,key:tempId});
-    }
-    LS.set("clientes",clientes);LS.set("fila",filaPendentes);
+    const tempId=db.ref("clientes").push().key;
+    clientes.push({id:tempId,...o});
+    filaPendentes.push({col:"clientes",op:"push",data:o,tempId,key:tempId});
   }
+  _cliIdx=null;
+  LS.set("clientes",clientes);salvarFila();
   editCli=null;
-  toast(nuvemOk()?"Cliente salvo":"Cliente salvo offline ✓");render();
+  toast(nuvemOk()?"Cliente salvo ✓":"Cliente salvo no celular ✓ — envia sozinho quando a internet voltar");render();
+  processarFila(false);
 }
 function setV(id,v){const e=document.getElementById(id);if(e&&v)e.value=v;}
 async function buscarCNPJ(){
