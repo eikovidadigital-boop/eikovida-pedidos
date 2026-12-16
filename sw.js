@@ -1,8 +1,8 @@
 // EikoVida Pedidos - service worker
-const CACHE = "eiko-pedidos-v15";          // arquivos do app (troca a cada atualizacao)
+const CACHE = "eiko-pedidos-v16";          // arquivos do app (troca a cada atualizacao)
 const FOTOS = "eiko-fotos-v1";            // fotos dos produtos (permanece entre atualizacoes)
 const SHELL = [
-  "./", "./instalar.html", "./manifest.json", "./nfe.js",
+  "./", "./instalar.html", "./manifest.json", "./nfe.js", "./danfe.js",
   "./icon-192.png", "./icon-512.png", "./logo.png", "./simbolo.png",
   // bibliotecas do app: ficam guardadas no aparelho para o app abrir sem internet
   "./lib/firebase-app-compat.js", "./lib/firebase-database-compat.js", "./lib/firebase-auth-compat.js",

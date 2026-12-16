@@ -1,0 +1,109 @@
+// Conversa direta com a SEFAZ: SOAP 1.2 sobre TLS mutuo (o certificado A1 da empresa
+// se identifica na conexao). Confia no servidor da SEFAZ pela cadeia ICP-Brasil + raizes publicas.
+import https from "node:https";
+import tls from "node:tls";
+import { constants } from "node:crypto";
+import { CADEIA_ICP } from "./cadeia-icp.mjs";
+import { WEBSERVICES } from "./webservices.mjs";
+import { tag, bloco } from "./xml.mjs";
+import { NS_NFE } from "./assinatura.mjs";
+
+const SERVICO = {
+  aut: ["NFeAutorizacao4", "nfeAutorizacaoLote"],
+  cons: ["NFeConsultaProtocolo4", "nfeConsultaNF"],
+  stat: ["NFeStatusServico4", "nfeStatusServicoNF"],
+  evt: ["NFeRecepcaoEvento4", "nfeRecepcaoEvento"],
+  inut: ["NFeInutilizacao4", "nfeInutilizacaoNF"],
+};
+let CAS = null;
+function cas(extra) {
+  if (!CAS) CAS = [...tls.rootCertificates, ...CADEIA_ICP];
+  return extra ? CAS.concat(extra) : CAS;
+}
+
+export function urlServico(uf, ambiente, servico, sobrescrever) {
+  if (sobrescrever) return sobrescrever.replace(/\/$/, "") + "/" + servico;
+  const u = ((WEBSERVICES[ambiente] || {})[uf] || {})[servico];
+  if (!u) throw new Error("Webservice da SEFAZ não encontrado para " + uf);
+  return u;
+}
+
+export function soap(servico, xml) {
+  const [ns] = SERVICO[servico];
+  return '<?xml version="1.0" encoding="UTF-8"?><soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap12="http://www.w3.org/2003/05/soap-envelope"><soap12:Body><nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/' + ns + '">' + xml + "</nfeDadosMsg></soap12:Body></soap12:Envelope>";
+}
+
+export function chamar({ url, servico, xml, cert, timeoutMs = 7000, caExtra }) {
+  const [ns, op] = SERVICO[servico];
+  const corpo = soap(servico, xml);
+  const u = new URL(url);
+  return new Promise((ok, erro) => {
+    const req = https.request({
+      method: "POST", hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search,
+      key: cert.chavePem, cert: cert.cadeiaPem || cert.certPem, ca: cas(caExtra),
+      minVersion: "TLSv1.2", ciphers: "DEFAULT@SECLEVEL=1",
+      secureOptions: constants.SSL_OP_LEGACY_SERVER_CONNECT,
+      servername: u.hostname,
+      headers: {
+        "Content-Type": 'application/soap+xml; charset=utf-8; action="http://www.portalfiscal.inf.br/nfe/wsdl/' + ns + "/" + op + '"',
+        "Content-Length": Buffer.byteLength(corpo),
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      const partes = [];
+      res.on("data", (c) => partes.push(c));
+      res.on("end", () => {
+        const txt = Buffer.concat(partes).toString("utf8");
+        if (res.statusCode >= 400 && !/cStat/.test(txt)) {
+          const e = new Error("SEFAZ respondeu HTTP " + res.statusCode + (tag(txt, "Text") ? ": " + tag(txt, "Text") : ""));
+          e.rede = true; return erro(e);
+        }
+        ok(txt);
+      });
+    });
+    req.on("timeout", () => { req.destroy(Object.assign(new Error("A SEFAZ não respondeu a tempo"), { rede: true, timeout: true })); });
+    req.on("error", (e) => erro(Object.assign(new Error(e.timeout ? e.message : "Falha de conexão com a SEFAZ: " + (e.code || e.message)), { rede: true, timeout: !!e.timeout })));
+    req.end(corpo);
+  });
+}
+
+// ---- mensagens ----
+export const msgAutorizacao = (nfeXml, idLote) =>
+  '<enviNFe xmlns="' + NS_NFE + '" versao="4.00"><idLote>' + idLote + "</idLote><indSinc>1</indSinc>" + nfeXml + "</enviNFe>";
+export const msgConsulta = (chave, tpAmb) =>
+  '<consSitNFe xmlns="' + NS_NFE + '" versao="4.00"><tpAmb>' + tpAmb + "</tpAmb><xServ>CONSULTAR</xServ><chNFe>" + chave + "</chNFe></consSitNFe>";
+export const msgStatus = (cUF, tpAmb) =>
+  '<consStatServ xmlns="' + NS_NFE + '" versao="4.00"><tpAmb>' + tpAmb + "</tpAmb><cUF>" + cUF + "</cUF><xServ>STATUS</xServ></consStatServ>";
+export const msgEvento = (eventoXml, idLote) =>
+  '<envEvento xmlns="' + NS_NFE + '" versao="1.00"><idLote>' + idLote + "</idLote>" + eventoXml + "</envEvento>";
+
+// ---- leitura das respostas ----
+export function lerProtocolo(resp) {
+  const prot = bloco(resp, "protNFe");
+  const inf = prot ? tag(prot, "infProt") : "";
+  return {
+    cStatLote: tag(resp, "cStat"), xMotivoLote: tag(resp, "xMotivo"),
+    prot, cStat: inf ? tag(inf, "cStat") : "", xMotivo: inf ? tag(inf, "xMotivo") : "",
+    nProt: inf ? tag(inf, "nProt") : "", dhRecbto: inf ? tag(inf, "dhRecbto") : "", chave: inf ? tag(inf, "chNFe") : "",
+  };
+}
+export function lerEvento(resp) {
+  const ret = bloco(resp, "retEvento");
+  const inf = ret ? tag(ret, "infEvento") : "";
+  return {
+    cStatLote: tag(resp, "cStat"), xMotivoLote: tag(resp, "xMotivo"), ret,
+    cStat: inf ? tag(inf, "cStat") : "", xMotivo: inf ? tag(inf, "xMotivo") : "", nProt: inf ? tag(inf, "nProt") : "",
+    dhRegEvento: inf ? tag(inf, "dhRegEvento") : "",
+  };
+}
+// protNFe dentro do nfeProc precisa do namespace explicito quando vier com prefixo
+export function nfeProc(nfeXml, protXml) {
+  let p = protXml.replace(/<(\/?)\w+:/g, "<$1").replace(/\sxmlns:\w+="[^"]*"/g, "");
+  if (!/^<protNFe[^>]*xmlns=/.test(p)) p = p.replace(/^<protNFe/, '<protNFe xmlns="' + NS_NFE + '"');
+  return '<?xml version="1.0" encoding="UTF-8"?><nfeProc xmlns="' + NS_NFE + '" versao="4.00">' + nfeXml + p + "</nfeProc>";
+}
+export function procEvento(eventoXml, retXml) {
+  let r = retXml.replace(/<(\/?)\w+:/g, "<$1").replace(/\sxmlns:\w+="[^"]*"/g, "");
+  if (!/^<retEvento[^>]*xmlns=/.test(r)) r = r.replace(/^<retEvento/, '<retEvento xmlns="' + NS_NFE + '"');
+  return '<?xml version="1.0" encoding="UTF-8"?><procEventoNFe xmlns="' + NS_NFE + '" versao="1.00">' + eventoXml + r + "</procEventoNFe>";
+}

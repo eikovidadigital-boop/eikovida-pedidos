@@ -1,37 +1,58 @@
 /* =====================================================================
    NOTA FISCAL ELETRONICA (NF-e modelo 55) — modulo do administrador
-   - O navegador monta a nota a partir do pedido e manda para /api/nfe
-     (Cloudflare), que repassa para a Focus NFe. A Focus guarda o certificado
-     digital, assina, transmite para a SEFAZ e guarda XML/DANFE por 5 anos.
-   - Nenhum certificado, token ou senha fica no Firebase nem no repositorio.
-   - A senha da area fiscal fica so no aparelho do administrador.
-   - Pedido guarda a nota em "nfe" (producao) ou "nfeH" (homologacao/teste).
+   Emissor PROPRIO, sem mensalidade:
+   - o app monta a nota a partir do pedido e manda para o SERVIDOR FISCAL da
+     Eiko Vida (Netlify, plano gratis, pasta fiscal/ do repositorio);
+   - o servidor guarda o certificado A1 cifrado, assina o XML, transmite direto
+     para a SEFAZ e guarda os XML autorizados (guarda obrigatoria de 5 anos);
+   - o DANFE (PDF) e gerado aqui no aparelho a partir do XML (danfe.js).
+   Nenhum certificado, senha ou XML fica no Firebase nem no repositorio.
+   Pedido guarda o resumo da nota em "nfe" (producao) ou "nfeH" (homologacao).
    ===================================================================== */
 
 let fiscalCfg = {};
-let nfeStatus = null;          // resposta de /api/nfe/status (ambiente, cnpj, tokens)
+let nfeStatus = null;          // resposta de /api/status do servidor fiscal
 let nfeOcupado = false;
 
 const FISCAL_PADRAO = {
-  ufEmitente: "", regime: "1", natureza: "Venda de mercadoria",
+  natureza: "Venda de mercadoria",
   cfopDentro: "5102", cfopFora: "6102", cfopForaNaoContrib: "6108",
   cfopStDentro: "5405", cfopStFora: "6404",
   icmsSit: "102", origem: "0", pisCst: "49", cofinsCst: "49",
   modalidadeFrete: "9", presenca: "9",
   infCompl: "DOCUMENTO EMITIDO POR ME OU EPP OPTANTE PELO SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI.",
   conferido: false,
+  // regime normal (Lucro Presumido / Lucro Real)
+  tribFederal: "presumido", icmsCst: "00", aliqInterna: "", fcp: "0", reducaoBase: "0",
+  pisCstN: "01", pPIS: "0.65", pCOFINS: "3.00", excluirIcms: true,
+  ibsCst: "000", cClassTrib: "000001", pIBSUF: "0.10", pIBSMun: "0.00", pCBS: "0.90",
 };
-// situacoes de ICMS que o modulo sabe emitir sem calculo de imposto
-const SIT_SIMPLES = { "101": "101 - Simples com crédito", "102": "102 - Simples sem crédito", "103": "103 - Simples isento (faixa)", "300": "300 - Imune", "400": "400 - Não tributada", "500": "500 - ICMS já cobrado por ST" };
-const SIT_NORMAL = { "40": "40 - Isenta", "41": "41 - Não tributada", "60": "60 - ICMS já cobrado por ST" };
+const TRIB_FEDERAL = { presumido: { nome: "Lucro Presumido (cumulativo)", pPIS: "0.65", pCOFINS: "3.00" }, real: { nome: "Lucro Real (não cumulativo)", pPIS: "1.65", pCOFINS: "7.60" } };
+const SIT_NORMAL = { "00": "00 - Tributada integralmente", "20": "20 - Com redução de base", "40": "40 - Isenta", "41": "41 - Não tributada", "50": "50 - Suspensão", "60": "60 - ICMS já cobrado por ST" };
+const PIS_PROD = { "04": "04 - Monofásico (revenda, alíquota zero)", "06": "06 - Alíquota zero", "07": "07 - Isenta" };
+const NCM_MONOFASICO = /^(3303|3304|3305|3307|3401|3402)/;
+// aliquota interestadual de ICMS: importado 4%; Sul/Sudeste (menos ES) para N/NE/CO/ES 7%; demais 12%
+function aliqInterestadual(ufO, ufD, origem) {
+  if (["1", "2", "3", "8"].includes(String(origem))) return 4;
+  const sulSudeste = ["SP", "RJ", "MG", "PR", "SC", "RS"];
+  if (sulSudeste.includes(ufO) && !sulSudeste.includes(ufD)) return 7;
+  return 12;
+}
+// situacoes de ICMS do Simples Nacional que o emissor monta sem calculo de imposto
+const SIT_SIMPLES = { "102": "102 - Simples sem crédito", "103": "103 - Simples isento (faixa)", "300": "300 - Imune", "400": "400 - Não tributada", "500": "500 - ICMS já cobrado por ST" };
 const SIT_ST = ["500", "60"];
 const UFS = "AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO".split(" ");
 
 function cfgFiscal() { return Object.assign({}, FISCAL_PADRAO, fiscalCfg || {}); }
 function chaveFiscal() { return LS.get("nfe_chave", ""); }
+function servidorFiscal() { return String(LS.get("nfe_servidor", "") || (fiscalCfg && fiscalCfg.servidor) || "").replace(/\/+$/, ""); }
 function nfeAmb() { return (nfeStatus && nfeStatus.ambiente) || LS.get("nfe_amb", "homologacao"); }
 function nfeCampo(amb) { return (amb || nfeAmb()) === "producao" ? "nfe" : "nfeH"; }
 function nfeDoPedido(o, amb) { return (o && o[nfeCampo(amb)]) || null; }
+function ufEmitente() { return (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.uf) || LS.get("nfe_uf", "") || ""; }
+function regimeNormal() { return String((nfeStatus && nfeStatus.emitente && nfeStatus.emitente.crt) || LS.get("nfe_crt", "1")) === "3"; }
+function sitsRegime() { return regimeNormal() ? SIT_NORMAL : SIT_SIMPLES; }
+const SERVIDOR_SUGERIDO = "https://eikovida-fiscal.netlify.app";
 
 quandoAcesso(() => {
   try {
@@ -44,32 +65,34 @@ quandoAcesso(() => {
 });
 try { fiscalCfg = LS.get("fiscal", {}); } catch (e) {}
 
-/* ---------- conversa com o servidor ---------- */
+/* ---------- conversa com o servidor fiscal ---------- */
 async function nfeApi(caminho, opcoes) {
   const o = opcoes || {};
+  const base = servidorFiscal();
+  if (!base) throw new Error("Informe o endereço do servidor fiscal em Menu › Nota Fiscal");
   const ch = chaveFiscal();
   if (!ch) throw new Error("Cadastre a senha da área fiscal em Menu › Nota Fiscal");
-  const init = { method: o.metodo || "GET", headers: { "x-chave-fiscal": ch }, cache: "no-store" };
+  const init = { method: o.metodo || "GET", headers: { "x-chave-fiscal": ch }, cache: "no-store", mode: "cors" };
   if (o.corpo !== undefined) { init.headers["content-type"] = "application/json"; init.body = JSON.stringify(o.corpo); }
   let r;
-  try { r = await fetch("/api/nfe/" + caminho, init); }
-  catch (e) { throw new Error("Sem conexão com o servidor fiscal"); }
-  if (o.arquivo) {
+  try { r = await fetch(base + "/api/" + caminho, init); }
+  catch (e) { throw new Error("Sem conexão com o servidor fiscal (confira a internet e o endereço do servidor)"); }
+  if (o.bruto) {
     if (!r.ok) { let m = "Arquivo indisponível"; try { m = (await r.json()).erro || m; } catch (_) {} throw new Error(m); }
     return r;
   }
   let d = {};
-  try { d = await r.json(); } catch (e) {
-    throw new Error(r.status === 404 ? "Servidor fiscal ainda não publicado (falta o merge)" : "Resposta inválida do servidor fiscal");
-  }
+  try { d = await r.json(); } catch (e) { throw new Error("Resposta inválida do servidor fiscal (HTTP " + r.status + ")"); }
   if (r.status === 401) throw new Error("Senha da área fiscal incorreta");
-  if (r.status === 503 && d.travado) throw new Error("Módulo fiscal travado: falta configurar o Cloudflare");
+  if (r.status === 503 && d.travado) throw new Error("Servidor fiscal travado: falta a variável NFE_CHAVE no Netlify");
+  if (!d.ok && o.lancarErro !== false) throw new Error(d.erro || "Erro no servidor fiscal");
   return d;
 }
-async function nfeAtualizarStatus() {
-  const d = await nfeApi("status");
-  if (!d.ok) throw new Error(d.erro || "Servidor fiscal com problema");
+async function nfeAtualizarStatus(sefaz) {
+  const d = await nfeApi("status" + (sefaz ? "?sefaz=1" : ""));
   nfeStatus = d; LS.set("nfe_amb", d.ambiente);
+  if (d.emitente && d.emitente.uf) LS.set("nfe_uf", d.emitente.uf);
+  if (d.emitente && d.emitente.crt) LS.set("nfe_crt", d.emitente.crt);
   return d;
 }
 
@@ -89,11 +112,6 @@ function cnpjOk(c) {
 const cent = (v) => Math.round((Number(v) || 0) * 100 + 1e-7) / 100;
 function unidadeDe(p) { const u = String((p && p.embalagem) || "UN").split("/")[0].replace(/[^A-Za-z]/g, "").toUpperCase(); return (u || "UN").slice(0, 6); }
 function gtinOk(g) { g = soDig(g); return [8, 12, 13, 14].includes(g.length) ? g : ""; }
-function agoraComFuso() {
-  const d = new Date(), off = -d.getTimezoneOffset(), p = (n) => String(Math.abs(n)).padStart(2, "0");
-  const loc = new Date(d.getTime() + off * 60000).toISOString().slice(0, 19);
-  return loc + (off >= 0 ? "+" : "-") + p(Math.trunc(off / 60)) + ":" + p(off % 60);
-}
 function formaPagamento(o) {
   const f = String(o.forma || ""), c = String(o.cond || "");
   if (/esp[eé]cie|dinheiro/i.test(c)) return { cod: "01" };
@@ -105,19 +123,44 @@ function formaPagamento(o) {
 }
 function diasDaCondicao(cond) { return String(cond || "").split("/").map((x) => parseInt(x, 10)).filter((n) => !isNaN(n) && n >= 0 && n <= 365); }
 function dataMaisDias(n) { const d = new Date(); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); }
+const semAcento = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase().replace(/[^A-Z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+
+// codigo IBGE do municipio (obrigatorio na NF-e) pela lista oficial na BrasilAPI
+async function codigoIbge(cidade, uf) {
+  uf = String(uf || "").toUpperCase(); if (!UFS.includes(uf) || !cidade) return "";
+  let lista = LS.get("ibge_" + uf, null);
+  if (!lista) {
+    const r = await fetch("https://brasilapi.com.br/api/ibge/municipios/v1/" + uf + "?providers=dados-abertos-br,gov,wikipedia");
+    if (!r.ok) return "";
+    lista = (await r.json()).map((m) => [semAcento(m.nome), String(m.codigo_ibge)]);
+    LS.set("ibge_" + uf, lista);
+  }
+  const alvo = semAcento(cidade);
+  const achou = lista.find((m) => m[0] === alvo) || lista.find((m) => m[0].replace(/ D[AEO]S? /g, " ") === alvo.replace(/ D[AEO]S? /g, " "));
+  return achou ? achou[1] : "";
+}
+async function garantirIbge(cli) {
+  if (!cli || !cli.id || soDig(cli.ibge).length === 7 || !cli.cidade || !cli.uf) return;
+  try {
+    const cod = await codigoIbge(cli.cidade, cli.uf);
+    if (cod) { cli.ibge = cod; if (nuvemOk()) db.ref("clientes/" + cli.id).update({ ibge: cod }); }
+  } catch (e) {}
+}
 
 // monta a nota e devolve { nota, erros[], avisos[] }
 function montarNota(o) {
   const erros = [], avisos = [], cfg = cfgFiscal();
   const cli = (typeof cliDoPedido === "function" ? cliDoPedido(o) : null) || {};
   const amb = nfeAmb();
+  const ufEmit = ufEmitente();
 
   if (!o) return { erros: ["Pedido não encontrado"], avisos };
   if (/cancel/i.test(o.situacao || "")) erros.push("Pedido cancelado");
   const tipo = o.tipo || "Pedido";
   if (tipo !== "Pedido") erros.push("Pedido do tipo \"" + tipo + "\": o módulo emite só nota de venda. " + (tipo === "Orçamento" ? "Converta em pedido antes." : "Bonificação/troca precisam de CFOP próprio (fale com o contador)."));
-  if (!UFS.includes(cfg.ufEmitente)) erros.push("Configure a UF da empresa em Menu › Nota Fiscal");
+  if (!UFS.includes(ufEmit)) erros.push("Cadastre os dados da empresa emitente em Menu › Nota Fiscal");
   if (amb === "producao" && !cfg.conferido) erros.push("Em produção: marque \"Regras conferidas pelo contador\" em Menu › Nota Fiscal");
+  if (amb === "producao" && nfeStatus && !(nfeStatus.numeracao && nfeStatus.numeracao.producao && nfeStatus.numeracao.producao.proximo)) erros.push("Em produção: informe a série e o próximo número (o que vem depois do último do Bling) em Menu › Nota Fiscal › Numeração");
 
   // destinatario
   if (!cli.id) erros.push("Cliente sem cadastro no sistema — cadastre o cliente e vincule ao pedido");
@@ -133,6 +176,7 @@ function montarNota(o) {
   if (!String(cli.cidade || "").trim()) erros.push("Cliente sem cidade");
   if (!UFS.includes(uf)) erros.push("Cliente sem UF válida");
   if (cep.length !== 8) erros.push("Cliente sem CEP válido");
+  if (cli.cidade && UFS.includes(uf) && soDig(cli.ibge).length !== 7) erros.push("Não achei o código IBGE de \"" + cli.cidade + "/" + uf + "\" — confira o nome da cidade no cadastro");
 
   const ieTxt = String(cli.ie || "").trim();
   let indIE = 9, ie = "";
@@ -140,12 +184,14 @@ function montarNota(o) {
   else if (soDig(ieTxt).length >= 2 && ehCnpj) { indIE = 1; ie = soDig(ieTxt); }
   if (ehCnpj && indIE === 9) avisos.push("Cliente com CNPJ e sem inscrição estadual: a nota sai como NÃO contribuinte (consumidor final). Se a loja tem IE, preencha no cadastro antes de emitir.");
   const consumidorFinal = indIE === 9 || !!o.consumidorFinal;
-  const dentro = uf === cfg.ufEmitente;
+  const dentro = uf === ufEmit;
   if (!dentro && consumidorFinal) avisos.push("Venda para outro estado a consumidor final: pode gerar DIFAL a recolher. Confirme com o contador.");
 
   // itens
-  const sitPadrao = String(cfg.icmsSit || "");
-  const validas = cfg.regime === "3" ? SIT_NORMAL : SIT_SIMPLES;
+  const normal = regimeNormal();
+  const SITS = normal ? SIT_NORMAL : SIT_SIMPLES;
+  const sitPadrao = String(normal ? cfg.icmsCst || "00" : cfg.icmsSit || "102");
+  if (normal && !dentro && consumidorFinal) erros.push("Regime normal: venda a consumidor final não contribuinte de outro estado exige DIFAL — ainda não suportado. Fale com o contador.");
   const lista = itensDe(o).filter((i) => Number(i.qtd) > 0);
   if (!lista.length) erros.push("Pedido sem itens");
   const items = [];
@@ -155,8 +201,8 @@ function montarNota(o) {
     const ncm = soDig(p.ncm);
     if (!p.id) erros.push("Item sem cadastro de produto: " + nome);
     else if (ncm.length !== 8) erros.push("Produto sem NCM (8 dígitos): " + nome);
-    const sit = String(p.icmsSit || sitPadrao);
-    if (!validas[sit]) erros.push("Situação de ICMS \"" + sit + "\" não suportada para o regime escolhido: " + nome);
+    const sit = String((p.icmsSit && SITS[p.icmsSit] ? p.icmsSit : "") || sitPadrao);
+    if (!SITS[sit]) erros.push("Situação de ICMS \"" + sit + "\" não serve para o regime da empresa: " + nome);
     const st = SIT_ST.includes(sit);
     const cfop = st ? (dentro ? cfg.cfopStDentro : cfg.cfopStFora)
       : dentro ? cfg.cfopDentro : (consumidorFinal ? cfg.cfopForaNaoContrib : cfg.cfopFora);
@@ -168,18 +214,33 @@ function montarNota(o) {
       descricao: nome.slice(0, 120),
       cfop: soDig(cfop),
       codigo_ncm: ncm,
-      unidade_comercial: unidadeDe(p), unidade_tributavel: unidadeDe(p),
-      quantidade_comercial: qtd, quantidade_tributavel: qtd,
-      valor_unitario_comercial: Math.round(preco * 1e6) / 1e6, valor_unitario_tributavel: Math.round(preco * 1e6) / 1e6,
+      unidade_comercial: unidadeDe(p),
+      quantidade_comercial: qtd,
+      valor_unitario_comercial: Math.round(preco * 1e6) / 1e6,
       valor_bruto: cent(qtd * preco),
-      inclui_no_total: 1,
       icms_origem: String(p.icmsOrigem || cfg.origem || "0"),
       icms_situacao_tributaria: sit,
-      pis_situacao_tributaria: cfg.pisCst,
-      cofins_situacao_tributaria: cfg.cofinsCst,
+      pis_situacao_tributaria: p.pisCst || (normal ? cfg.pisCstN : cfg.pisCst),
+      cofins_situacao_tributaria: p.pisCst || (normal ? cfg.pisCstN : cfg.cofinsCst),
     };
+    if (normal) {
+      const orig = it.icms_origem;
+      if (["00", "20"].includes(sit)) {
+        const aliq = dentro ? Number(String(p.icmsAliq || cfg.aliqInterna || "").replace(",", ".")) : aliqInterestadual(ufEmit, uf, orig);
+        if (!(aliq > 0)) erros.push("Informe a alíquota interna de ICMS em Menu › Nota Fiscal › Regras fiscais");
+        it.icms_aliquota = aliq;
+        if (dentro && Number(cfg.fcp) > 0) it.fcp_percentual = Number(cfg.fcp);
+        if (sit === "20") it.icms_reducao_base = Number(String(p.reducaoBase || cfg.reducaoBase || 0).replace(",", "."));
+      }
+      if (["01", "02"].includes(it.pis_situacao_tributaria)) {
+        it.pis_aliquota = Number(String(cfg.pPIS).replace(",", "."));
+        it.cofins_aliquota = Number(String(cfg.pCOFINS).replace(",", "."));
+      }
+      it.excluir_icms_pis_cofins = cfg.excluirIcms !== false;
+      it.ibscbs = { cst: cfg.ibsCst, cClassTrib: cfg.cClassTrib, pIBSUF: Number(cfg.pIBSUF), pIBSMun: Number(cfg.pIBSMun), pCBS: Number(cfg.pCBS) };
+    }
     const gt = gtinOk(p.codbarras);
-    if (gt) { it.codigo_barras_comercial = gt; it.codigo_barras_tributavel = gt; }
+    if (gt) it.codigo_barras_comercial = gt;
     if (soDig(p.cest).length === 7) it.cest = soDig(p.cest);
     else if (st) avisos.push("Produto com ICMS por ST sem CEST: " + nome);
     items.push(it);
@@ -208,9 +269,6 @@ function montarNota(o) {
 
   const nota = {
     natureza_operacao: String(cfg.natureza || "Venda de mercadoria").slice(0, 60),
-    data_emissao: agoraComFuso(),
-    tipo_documento: 1,
-    finalidade_emissao: 1,
     local_destino: dentro ? 1 : 2,
     consumidor_final: consumidorFinal ? 1 : 0,
     presenca_comprador: Number(cfg.presenca || 9),
@@ -220,18 +278,16 @@ function montarNota(o) {
     numero_destinatario: String(cli.numero || "S/N").slice(0, 60),
     bairro_destinatario: String(cli.bairro || "").slice(0, 60),
     municipio_destinatario: String(cli.cidade || "").slice(0, 60),
+    codigo_municipio_destinatario: soDig(cli.ibge),
     uf_destinatario: uf,
     cep_destinatario: cep,
-    pais_destinatario: "Brasil",
     modalidade_frete: Number(cfg.modalidadeFrete || 9),
     formas_pagamento: [fp],
     items,
   };
-  if (![0, 1, 5].includes(nota.presenca_comprador)) nota.indicador_intermediario = 0;
   if (ehCnpj) nota.cnpj_destinatario = doc; else if (ehCpf) nota.cpf_destinatario = doc;
   if (ie) nota.inscricao_estadual_destinatario = ie;
   if (cli.complemento) nota.complemento_destinatario = String(cli.complemento).slice(0, 60);
-  if (soDig(cli.ibge).length === 7) nota.codigo_municipio_destinatario = soDig(cli.ibge);
   const fone = soDig(cli.telefone || cli.whatsapp).replace(/^55(?=\d{10,11}$)/, "");
   if (fone.length >= 10 && fone.length <= 11) nota.telefone_destinatario = fone;
   if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(cli.email || "").trim())) nota.email_destinatario = String(cli.email).trim();
@@ -246,10 +302,8 @@ function montarNota(o) {
       return { numero: String(k + 1).padStart(3, "0"), data_vencimento: dataMaisDias(d), valor: v };
     });
     nota.numero_fatura = String(o.numero || "1");
-    nota.valor_original_fatura = total;
-    nota.valor_liquido_fatura = total;
   }
-  const inf = [String(cfg.infCompl || "").trim(), o.numero ? "Pedido nº " + o.numero + "." : "", o.ordemCompra ? "Ordem de compra: " + o.ordemCompra + "." : ""].filter(Boolean).join(" ");
+  const inf = [normal && /SIMPLES NACIONAL/i.test(cfg.infCompl || "") ? "" : String(cfg.infCompl || "").trim(), o.numero ? "Pedido nº " + o.numero + "." : "", o.ordemCompra ? "Ordem de compra: " + o.ordemCompra + "." : ""].filter(Boolean).join(" ");
   if (inf) nota.informacoes_adicionais_contribuinte = inf.slice(0, 2000);
 
   return { nota, erros: [...new Set(erros)], avisos: [...new Set(avisos)], cli, total };
@@ -258,8 +312,8 @@ function montarNota(o) {
 /* ---------- selo na Central de Pedidos ---------- */
 const NFE_ROTULO = {
   autorizado: ["🧾", "#15803d", "NF-e"], cancelado: ["🧾", "#888", "NF-e cancelada"],
-  processando_autorizacao: ["⏳", "#b45309", "NF-e processando"], enviando: ["⏳", "#b45309", "NF-e enviando"],
-  erro_autorizacao: ["⚠️", "#d33", "NF-e com erro"], denegado: ["⛔", "#d33", "NF-e denegada"], rejeitada: ["⚠️", "#d33", "NF-e com erro"],
+  processando: ["⏳", "#b45309", "NF-e processando"], enviando: ["⏳", "#b45309", "NF-e enviando"], incerto: ["⏳", "#b45309", "NF-e aguardando SEFAZ"],
+  rejeitada: ["⚠️", "#d33", "NF-e com erro"], denegado: ["⛔", "#d33", "NF-e denegada"],
 };
 function seloNFe(o) {
   if (!ehAdmin || !o) return "";
@@ -271,7 +325,7 @@ function seloNFe(o) {
 function rotuloMenuNFe(o) {
   const n = nfeDoPedido(o);
   if (!n) return "Emitir nota fiscal (NF-e)";
-  if (n.status === "autorizado") return "Nota fiscal nº " + (n.numero || "") + " (DANFE, cancelar…)";
+  if (n.status === "autorizado") return "Nota fiscal nº " + (n.numero || "") + " (DANFE, XML, cancelar…)";
   return "Nota fiscal (NF-e)";
 }
 
@@ -290,6 +344,13 @@ function faixaAmbiente(amb) {
     ? `<div style="background:#15803d;color:#fff;border-radius:10px;padding:8px 10px;font-size:12px;font-weight:700;margin-bottom:10px">PRODUÇÃO — nota com valor fiscal</div>`
     : `<div style="background:#b45309;color:#fff;border-radius:10px;padding:8px 10px;font-size:12px;font-weight:700;margin-bottom:10px">HOMOLOGAÇÃO (TESTE) — nota sem valor fiscal</div>`;
 }
+function avisoCertificado() {
+  const c = nfeStatus && nfeStatus.certificado;
+  if (!c) return "";
+  if (c.vencido) return `<div class="card" style="border:2px solid #d33;background:#fff5f5;font-size:13px"><b style="color:#d33">Certificado digital vencido.</b> Envie o novo em Menu › Nota Fiscal.</div>`;
+  if (c.diasRestantes <= 30) return `<div class="card" style="background:#fffbeb;font-size:13px">Certificado digital vence em <b>${c.diasRestantes} dia(s)</b>. Renove antes para não parar a emissão.</div>`;
+  return "";
+}
 
 async function abrirNFe(id) {
   if (!ehAdmin) { toast("Somente o administrador"); return; }
@@ -297,8 +358,8 @@ async function abrirNFe(id) {
   const o = pedidos.find((x) => x.id === id); if (!o) return;
   if (o._pendente) { toast("Pedido ainda não sincronizado"); return; }
   caixaNFe("Nota fiscal · pedido " + esc(o.numero || ""), esc(o.cliente || ""), `<div style="text-align:center;padding:20px;color:var(--cinza)">Conferindo…</div>`);
-  if (!chaveFiscal()) {
-    document.getElementById("nfeCorpo").innerHTML = `<div style="font-size:13px;margin-bottom:10px">Cadastre a senha da área fiscal neste aparelho para emitir notas.</div>
+  if (!chaveFiscal() || !servidorFiscal()) {
+    document.getElementById("nfeCorpo").innerHTML = `<div style="font-size:13px;margin-bottom:10px">Configure o servidor fiscal e a senha da área fiscal neste aparelho para emitir notas.</div>
       <button class="btn btn-v" style="width:100%" onclick="fecharNFe();irPara('fiscal')">Abrir configuração fiscal</button>`;
     return;
   }
@@ -308,8 +369,9 @@ async function abrirNFe(id) {
       <button class="btn btn-g" style="width:100%" onclick="fecharNFe();irPara('fiscal')">Abrir configuração fiscal</button>`;
     return;
   }
+  await garantirIbge(cliDoPedido(o));
   const n = nfeDoPedido(o);
-  if (n && ["processando_autorizacao", "enviando"].includes(n.status)) { await consultarNFe(id, true); return; }
+  if (n && ["processando", "enviando", "incerto"].includes(n.status)) { await consultarNFe(id, true); return; }
   desenharNFe(id);
 }
 
@@ -317,32 +379,38 @@ function desenharNFe(id) {
   const el = document.getElementById("nfeCorpo"); if (!el) return;
   const o = pedidos.find((x) => x.id === id); if (!o) return;
   const amb = nfeAmb(), n = nfeDoPedido(o);
-  let h = faixaAmbiente(amb);
+  let h = faixaAmbiente(amb) + avisoCertificado();
 
   if (n && n.status === "autorizado") {
     h += `<div class="card" style="border:2px solid #22c55e;background:#f0fdf4">
       <div style="font-weight:800;color:#15803d">✓ Nota autorizada nº ${esc(n.numero || "")} · série ${esc(n.serie || "")}</div>
       <div style="font-size:11px;color:#555;word-break:break-all;margin-top:4px">Chave: ${esc(n.chave || "")}</div>
-      <div style="font-size:11px;color:#555;margin-top:2px">${n.quando ? "Autorizada em " + esc(new Date(n.quando).toLocaleString("pt-BR")) : ""}</div></div>
-      <div class="row"><button class="btn btn-v btn-sm" style="flex:1" onclick="baixarArqNFe('${id}','danfe')">📄 DANFE (PDF)</button>
-      <button class="btn btn-g btn-sm" style="flex:1" onclick="baixarArqNFe('${id}','xml')">🗂️ XML</button></div>
-      <div class="row" style="margin-top:6px"><button class="btn btn-w btn-sm" style="flex:1" onclick="compartilharDanfe('${id}')">📎 Enviar DANFE</button>
-      <button class="btn btn-o btn-sm" style="flex:1" onclick="emailNFe('${id}')">✉️ Por e-mail</button></div>
+      <div style="font-size:11px;color:#555;margin-top:2px">Protocolo ${esc(n.protocolo || "")}${n.quando ? " · " + esc(new Date(n.quando).toLocaleString("pt-BR")) : ""}</div>
+      ${(n.pulados || []).length ? `<div style="font-size:11px;color:#b45309;margin-top:4px">Número(s) ${n.pulados.map(esc).join(", ")} já usado(s) fora deste sistema (Bling) — foram pulados.</div>` : ""}</div>
+      <div class="row"><button class="btn btn-v btn-sm" style="flex:1" onclick="baixarDanfe('${id}')">📄 DANFE (PDF)</button>
+      <button class="btn btn-g btn-sm" style="flex:1" onclick="baixarXmlNFe('${id}','xml')">🗂️ XML</button></div>
+      <div class="row" style="margin-top:6px"><button class="btn btn-w btn-sm" style="flex:1" onclick="compartilharNFe('${id}')">📎 Enviar DANFE + XML ao cliente</button></div>
       <div class="row" style="margin-top:6px"><button class="btn btn-g btn-sm" style="flex:1" onclick="cceNFe('${id}')">✏️ Carta de correção</button>
       <button class="btn btn-r btn-sm" style="flex:1" onclick="cancelarNFe('${id}')">🚫 Cancelar nota</button></div>
-      ${(n.cce || []).length ? `<div style="font-size:12px;color:#555;margin-top:8px">${n.cce.length} carta(s) de correção · <a href="#" onclick="baixarArqNFe('${id}','cce');return false">baixar a última</a></div>` : ""}`;
+      ${(n.cce || []).length ? `<div style="font-size:12px;color:#555;margin-top:8px">${n.cce.length} carta(s) de correção · <a href="#" onclick="baixarXmlNFe('${id}','xmlcce${n.cce.length}');return false">XML da última</a></div>` : ""}
+      <div style="font-size:11px;color:#777;margin-top:8px">O cliente tem direito ao XML: use "Enviar DANFE + XML".</div>`;
     el.innerHTML = h; return;
   }
 
   if (n && n.status === "cancelado") {
     h += `<div class="card" style="background:#f6f6f6"><b>Nota nº ${esc(n.numero || "")} cancelada</b>
       <div style="font-size:12px;color:#555;margin-top:4px">${esc(n.justificativa || "")}</div>
-      <div class="row" style="margin-top:8px"><button class="btn btn-g btn-sm" style="flex:1" onclick="baixarArqNFe('${id}','xmlcancelamento')">XML do cancelamento</button></div></div>`;
+      <div class="row" style="margin-top:8px"><button class="btn btn-g btn-sm" style="flex:1" onclick="baixarDanfe('${id}')">DANFE (cancelada)</button>
+      <button class="btn btn-g btn-sm" style="flex:1" onclick="baixarXmlNFe('${id}','xmlcancelamento')">XML do cancelamento</button></div></div>`;
   }
-  if (n && /erro|rejeit|denegado/.test(n.status || "")) {
+  if (n && n.status === "denegado") {
+    h += `<div class="card" style="border:2px solid #d33;background:#fff5f5"><b style="color:#d33">Uso denegado pela SEFAZ</b>
+      <div style="font-size:13px;margin-top:6px">${esc(n.mensagem || "")}</div><div style="font-size:12px;margin-top:6px">Há irregularidade cadastral do emitente ou do cliente na SEFAZ. Fale com o contador antes de emitir de novo.</div></div>`;
+  }
+  if (n && n.status === "rejeitada") {
     h += `<div class="card" style="border:2px solid #d33;background:#fff5f5"><b style="color:#d33">A SEFAZ não autorizou a última tentativa</b>
       <div style="font-size:13px;margin-top:6px;white-space:pre-wrap">${esc(n.mensagem || "")}</div>
-      <div style="font-size:12px;color:#555;margin-top:6px">Corrija o que a mensagem pede (cadastro do cliente, NCM do produto ou regras fiscais) e emita de novo.</div></div>`;
+      <div style="font-size:12px;color:#555;margin-top:6px">Corrija o que a mensagem pede e emita de novo — sai com o mesmo número (nº ${esc(n.numero || "")}).</div></div>`;
   }
 
   const m = montarNota(o);
@@ -352,37 +420,42 @@ function desenharNFe(id) {
     const cli = m.cli || {};
     h += `<div class="row">${cli.id ? `<button class="btn btn-g btn-sm" style="flex:1" onclick="fecharNFe();abrirCadastroCliente('${cli.id}')">👤 Cadastro do cliente</button>` : ""}
       ${cli.id && soDig(cli.cnpj).length === 14 ? `<button class="btn btn-o btn-sm" style="flex:1" onclick="completarClienteCnpj('${cli.id}','${id}')">🔍 Completar pelo CNPJ</button>` : ""}</div>
-      <button class="btn btn-g btn-sm" style="width:100%;margin-top:6px" onclick="fecharNFe();irPara('fiscal')">⚙️ Regras fiscais e NCM dos produtos</button>`;
+      <button class="btn btn-g btn-sm" style="width:100%;margin-top:6px" onclick="fecharNFe();irPara('fiscal')">⚙️ Nota Fiscal: empresa, numeração, regras e NCM</button>`;
     el.innerHTML = h; return;
   }
   const nota = m.nota;
+  const prox = nfeStatus && nfeStatus.numeracao && nfeStatus.numeracao[amb];
   h += `<div class="card"><div style="font-size:13px"><b>${esc(m.cli.nome || "")}</b><br>${esc(nota.cnpj_destinatario ? "CNPJ " + nota.cnpj_destinatario : "CPF " + (nota.cpf_destinatario || ""))}
       ${nota.inscricao_estadual_destinatario ? " · IE " + esc(nota.inscricao_estadual_destinatario) : nota.indicador_inscricao_estadual_destinatario === 2 ? " · IE isento" : " · não contribuinte"}<br>
       ${esc(nota.municipio_destinatario)}/${esc(nota.uf_destinatario)} · ${nota.local_destino === 1 ? "dentro do estado" : "outro estado"}</div>
       <div style="font-size:13px;margin-top:8px">${nota.items.length} item(ns) · CFOP ${[...new Set(nota.items.map((i) => i.cfop))].join(", ")}</div>
       <div style="font-size:18px;font-weight:800;margin-top:6px">${brl(m.total)}</div>
-      ${nota.duplicatas ? `<div style="font-size:12px;color:#555">${nota.duplicatas.length} duplicata(s): ${nota.duplicatas.map((d) => dataBr(d.data_vencimento + "T12:00:00")).join(", ")}</div>` : ""}</div>`;
+      ${nota.duplicatas ? `<div style="font-size:12px;color:#555">${nota.duplicatas.length} duplicata(s): ${nota.duplicatas.map((d) => dataBr(d.data_vencimento + "T12:00:00")).join(", ")}</div>` : ""}
+      ${n && n.numero && n.status === "rejeitada" ? `<div style="font-size:12px;color:#555;margin-top:4px">Sai com o nº ${esc(n.numero)} (série ${esc(n.serie)})</div>` : prox && prox.proximo ? `<div style="font-size:12px;color:#555;margin-top:4px">Próximo número: ${esc(prox.proximo)} (série ${esc(prox.serie)})</div>` : ""}</div>`;
   if (m.avisos.length) h += `<div class="card" style="background:#fffbeb;border-color:#f59e0b"><b style="font-size:13px">Atenção</b><ul style="margin:6px 0 0 18px;padding:0;font-size:12px">${m.avisos.map((x) => `<li style="margin:3px 0">${esc(x)}</li>`).join("")}</ul></div>`;
   h += `<button class="btn btn-v" style="width:100%" id="btnEmitirNFe" onclick="emitirNFe('${id}')">🧾 ${amb === "producao" ? "Emitir NF-e" : "Emitir NF-e de teste"}</button>`;
   el.innerHTML = h;
 }
 
-async function salvarNFePedido(id, dados, amb) {
+function limparNFe(o) { Object.keys(o).forEach((k) => { if (o[k] === undefined || o[k] === null || o[k] === "") delete o[k]; }); return o; }
+// resumo da nota guardado no pedido (o XML completo fica so no servidor fiscal)
+function salvarNFePedido(id, d, amb) {
   const campo = nfeCampo(amb);
   const o = pedidos.find((x) => x.id === id);
   const atual = (o && o[campo]) || {};
-  const novo = limparNFe(Object.assign({}, atual, dados));
+  const novo = limparNFe(Object.assign({}, atual, {
+    ref: d.ref || atual.ref, ambiente: amb, status: d.status || atual.status,
+    numero: d.numero != null ? String(d.numero) : atual.numero, serie: d.serie != null ? String(d.serie) : atual.serie,
+    chave: d.chave || atual.chave, protocolo: d.nProt || atual.protocolo,
+    quando: d.status === "autorizado" ? (d.dhRecbto || atual.quando || new Date().toISOString()) : atual.quando,
+    mensagem: d.cStat || d.xMotivo ? [d.cStat ? "SEFAZ " + d.cStat : "", d.xMotivo || ""].filter(Boolean).join(" — ") : d.erro || atual.mensagem,
+    pulados: (d.pulados || []).length ? d.pulados.map((p) => String(p.numero)) : atual.pulados,
+    cce: d.cce ? d.cce.map((c) => ({ seq: c.seq, texto: c.texto, quando: c.quando })) : atual.cce,
+    justificativa: d.justificativa || atual.justificativa,
+    tentativa: d.tentativa != null ? d.tentativa : atual.tentativa,
+  }));
   gravarPedido(id, { [campo]: novo });
   return novo;
-}
-function limparNFe(o) { Object.keys(o).forEach((k) => { if (o[k] === undefined || o[k] === null) delete o[k]; }); return o; }
-function mensagemFocus(d) {
-  if (!d) return "";
-  if (Array.isArray(d.erros) && d.erros.length) return d.erros.map((e) => (e.campo ? e.campo + ": " : "") + (e.mensagem || "")).join("\n");
-  return [d.status_sefaz ? "SEFAZ " + d.status_sefaz : "", d.mensagem_sefaz || d.mensagem || d.erro || ""].filter(Boolean).join(" — ");
-}
-function dadosAutorizada(d) {
-  return { status: "autorizado", numero: d.numero || "", serie: d.serie || "", chave: d.chave_nfe || "", mensagem: d.mensagem_sefaz || "", quando: new Date().toISOString() };
 }
 
 async function emitirNFe(id) {
@@ -395,7 +468,7 @@ async function emitirNFe(id) {
   if (amb === "producao" && !confirm("Emitir NF-e com VALOR FISCAL para " + (m.cli.nome || "") + " no valor de " + brl(m.total) + "?")) return;
 
   const ant = nfeDoPedido(o, amb) || {};
-  // nova tentativa so depois de nota cancelada ou denegada; erro de autorizacao reaproveita a mesma referencia
+  // nova referencia so depois de nota cancelada ou denegada (a anterior continua valendo no historico)
   let tentativa = Number(ant.tentativa) || 1;
   if (["cancelado", "denegado"].includes(ant.status)) tentativa++;
   const base = ("ped" + String(id).replace(/[^A-Za-z0-9_-]/g, "")).slice(0, 52) + "-" + tentativa;
@@ -404,16 +477,21 @@ async function emitirNFe(id) {
   nfeOcupado = true;
   const b = document.getElementById("btnEmitirNFe"); if (b) { b.disabled = true; b.textContent = "Enviando para a SEFAZ…"; }
   // grava antes de enviar: se o app fechar no meio, a consulta acha a nota pela referencia
-  await salvarNFePedido(id, { ref, tentativa, status: "enviando", ambiente: amb, mensagem: "" }, amb);
+  salvarNFePedido(id, { ref, tentativa, status: "enviando" }, amb);
   try {
-    const d = await nfeApi("emitir", { metodo: "POST", corpo: { ref: base, nota: m.nota } });
-    if (d.status === "autorizado") { await salvarNFePedido(id, dadosAutorizada(d), amb); toast("NF-e autorizada ✓"); }
-    else if (d.status === "processando_autorizacao" || d.codigo === "already_processed" || d.codigo === "pending_operation") { nfeOcupado = false; await consultarNFe(id, true); return; }
-    else if (d.status === "erro_autorizacao" || d.status === "denegado") await salvarNFePedido(id, { status: d.status, mensagem: mensagemFocus(d) }, amb);
-    else await salvarNFePedido(id, { status: "rejeitada", mensagem: mensagemFocus(d) || "Erro ao enviar a nota" }, amb);
+    const d = await nfeApi("emitir", { metodo: "POST", corpo: { ref: base, nota: m.nota }, lancarErro: false });
+    if (!d.ok) {
+      if (d.rede) salvarNFePedido(id, { ref, status: "incerto", erro: d.erro }, amb);
+      else salvarNFePedido(id, { ref, status: "rejeitada", erro: d.erro }, amb);
+      toast(d.erro || "Não foi possível emitir");
+    } else {
+      salvarNFePedido(id, { ...d, ref: d.ref || ref, tentativa }, amb);
+      if (d.status === "autorizado") toast("NF-e autorizada ✓ nº " + d.numero);
+      if (["incerto", "processando", "enviando"].includes(d.status)) { nfeOcupado = false; await consultarNFe(id, true); return; }
+    }
   } catch (e) {
     toast(e.message);
-    await salvarNFePedido(id, { status: "processando_autorizacao", mensagem: "Sem resposta do servidor — toque em Atualizar" }, amb);
+    salvarNFePedido(id, { ref, status: "incerto", erro: e.message }, amb);
   }
   nfeOcupado = false;
   render(); desenharNFe(id);
@@ -423,65 +501,63 @@ async function consultarNFe(id, aguardar) {
   const o = pedidos.find((x) => x.id === id); if (!o) return;
   const amb = nfeAmb(); const n = nfeDoPedido(o, amb); if (!n || !n.ref) { desenharNFe(id); return; }
   const el = document.getElementById("nfeCorpo");
-  const tentativas = aguardar ? 15 : 1;
-  for (let k = 0; k < tentativas; k++) {
-    if (el) el.innerHTML = faixaAmbiente(amb) + `<div style="text-align:center;padding:20px;color:var(--cinza)">Aguardando a SEFAZ… ${k ? "(" + k * 3 + " s)" : ""}</div>`;
+  const voltas = aguardar ? 8 : 1;
+  for (let k = 0; k < voltas; k++) {
+    if (el) el.innerHTML = faixaAmbiente(amb) + `<div style="text-align:center;padding:20px;color:var(--cinza)">Conferindo na SEFAZ… ${k ? "(" + k * 4 + " s)" : ""}</div>`;
     let d;
-    try { d = await nfeApi("consultar?ref=" + encodeURIComponent(n.ref)); }
+    try { d = await nfeApi("consultar?ref=" + encodeURIComponent(n.ref), { lancarErro: false }); }
     catch (e) { toast(e.message); break; }
-    if (d.http === 404) { await salvarNFePedido(id, { status: "rejeitada", mensagem: "A nota não chegou à Focus NFe. Pode emitir de novo." }, amb); break; }
-    if (d.status === "autorizado") { await salvarNFePedido(id, dadosAutorizada(d), amb); toast("NF-e autorizada ✓"); break; }
-    if (d.status === "cancelado") { await salvarNFePedido(id, { status: "cancelado", numero: d.numero || n.numero, chave: d.chave_nfe || n.chave }, amb); break; }
-    if (d.status === "erro_autorizacao" || d.status === "denegado") { await salvarNFePedido(id, { status: d.status, mensagem: mensagemFocus(d) }, amb); break; }
-    if (d.status === "processando_autorizacao") {
-      await salvarNFePedido(id, { status: "processando_autorizacao" }, amb);
-      if (k < tentativas - 1) { await new Promise((r) => setTimeout(r, 3000)); continue; }
+    if (!d.ok) {
+      if (d.naoEncontrada) salvarNFePedido(id, { status: "rejeitada", erro: "A nota não chegou ao servidor fiscal. Pode emitir de novo." }, amb);
+      else toast(d.erro || "Erro na consulta");
+      break;
     }
-    break;
+    salvarNFePedido(id, d, amb);
+    if (!["incerto", "processando", "enviando"].includes(d.status)) { if (d.status === "autorizado") toast("NF-e autorizada ✓"); break; }
+    if (k < voltas - 1) await new Promise((r) => setTimeout(r, 4000));
   }
   render();
   const atual = nfeDoPedido(pedidos.find((x) => x.id === id), amb);
-  if (atual && atual.status === "processando_autorizacao" && el) {
-    el.innerHTML = faixaAmbiente(amb) + `<div class="card" style="background:#fffbeb"><b>A SEFAZ ainda está processando.</b><div style="font-size:12px;margin-top:4px">Isso acontece quando a SEFAZ está lenta. Não emita de novo: toque em Atualizar daqui a pouco.</div></div>
+  if (atual && ["incerto", "processando", "enviando"].includes(atual.status) && el) {
+    el.innerHTML = faixaAmbiente(amb) + `<div class="card" style="background:#fffbeb"><b>A SEFAZ ainda não confirmou.</b><div style="font-size:12px;margin-top:4px">Acontece quando a SEFAZ está lenta ou fora do ar. Não emita por outro sistema: toque em Atualizar daqui a pouco. O número ${esc(atual.numero || "")} fica reservado para este pedido.</div></div>
       <button class="btn btn-v" style="width:100%" onclick="consultarNFe('${id}',true)">🔄 Atualizar</button>`;
   } else desenharNFe(id);
 }
 
-async function obterArquivo(id, tipo) {
+async function xmlDaNota(id, tipo) {
   const o = pedidos.find((x) => x.id === id); const n = nfeDoPedido(o);
   if (!n || !n.ref) throw new Error("Nota não encontrada");
-  const r = await nfeApi("arquivo?ref=" + encodeURIComponent(n.ref) + "&tipo=" + tipo, { arquivo: true });
-  const blob = await r.blob();
-  const ext = /xml/.test(tipo) ? "xml" : "pdf";
-  const nome = "NFe-" + (n.numero || o.numero || "") + (tipo === "danfe" ? "" : "-" + tipo) + "." + ext;
-  return { blob, nome };
+  const r = await nfeApi("arquivo?ref=" + encodeURIComponent(n.ref) + "&tipo=" + (tipo || "xml"), { bruto: true });
+  return { xml: await r.text(), n, o };
 }
-async function baixarArqNFe(id, tipo) {
-  toast("Baixando…");
-  try {
-    const { blob, nome } = await obterArquivo(id, tipo);
-    const u = URL.createObjectURL(blob), a = document.createElement("a");
-    a.href = u; a.download = nome; document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(u), 60000);
-  } catch (e) { toast(e.message); }
+function baixarArquivo(blob, nome) {
+  const u = URL.createObjectURL(blob), a = document.createElement("a");
+  a.href = u; a.download = nome; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(u), 60000);
 }
-async function compartilharDanfe(id) {
-  toast("Preparando DANFE…");
+async function danfeBlob(id) {
+  const { xml, n } = await xmlDaNota(id, "xml");
+  if (typeof gerarDanfe !== "function") throw new Error("Gerador de DANFE não carregado");
+  const pdf = gerarDanfe(xml, { cancelada: n.status === "cancelado" });
+  return { blob: pdf.output("blob"), nome: "DANFE-" + n.numero + ".pdf", xml, n };
+}
+async function baixarDanfe(id) {
+  toast("Gerando DANFE…");
+  try { const d = await danfeBlob(id); baixarArquivo(d.blob, d.nome); } catch (e) { toast(e.message); }
+}
+async function baixarXmlNFe(id, tipo) {
+  toast("Baixando XML…");
+  try { const { xml, n } = await xmlDaNota(id, tipo); baixarArquivo(new Blob([xml], { type: "application/xml" }), "NFe-" + n.numero + (tipo === "xml" ? "" : "-" + tipo) + ".xml"); }
+  catch (e) { toast(e.message); }
+}
+async function compartilharNFe(id) {
+  toast("Preparando DANFE e XML…");
   try {
-    const { blob, nome } = await obterArquivo(id, "danfe");
-    const f = new File([blob], nome, { type: "application/pdf" });
-    if (navigator.canShare && navigator.canShare({ files: [f] })) await navigator.share({ files: [f], title: nome });
-    else { toast("Este aparelho não compartilha arquivo — baixando"); baixarArqNFe(id, "danfe"); }
+    const d = await danfeBlob(id);
+    const arquivos = [new File([d.blob], d.nome, { type: "application/pdf" }), new File([d.xml], "NFe-" + d.n.numero + ".xml", { type: "application/xml" })];
+    if (navigator.canShare && navigator.canShare({ files: arquivos })) await navigator.share({ files: arquivos, title: "NF-e " + d.n.numero });
+    else { toast("Este aparelho não compartilha arquivo — baixando os dois"); baixarArquivo(d.blob, d.nome); baixarArquivo(new Blob([d.xml], { type: "application/xml" }), "NFe-" + d.n.numero + ".xml"); }
   } catch (e) { if (e && e.name !== "AbortError") toast(e.message || "Não foi possível compartilhar"); }
-}
-async function emailNFe(id) {
-  const o = pedidos.find((x) => x.id === id); const cli = cliDoPedido(o) || {};
-  const em = prompt("Enviar XML e DANFE para o e-mail:", cli.email || "");
-  if (!em) return;
-  try {
-    const d = await nfeApi("email?ref=" + encodeURIComponent(nfeDoPedido(o).ref), { metodo: "POST", corpo: { emails: em.split(/[,; ]+/) } });
-    toast(d.ok ? "E-mail enviado ✓" : (d.erro || mensagemFocus(d) || "Não foi possível enviar"));
-  } catch (e) { toast(e.message); }
 }
 async function cancelarNFe(id) {
   const o = pedidos.find((x) => x.id === id); const amb = nfeAmb(); const n = nfeDoPedido(o, amb);
@@ -494,8 +570,7 @@ async function cancelarNFe(id) {
   if (!confirm("Cancelar a NF-e nº " + (n.numero || "") + "? Não dá para desfazer.")) return;
   try {
     const d = await nfeApi("cancelar?ref=" + encodeURIComponent(n.ref), { metodo: "POST", corpo: { justificativa: j.trim() } });
-    if (d.status === "cancelado") { await salvarNFePedido(id, { status: "cancelado", justificativa: j.trim(), canceladaEm: new Date().toISOString() }, amb); toast("Nota cancelada ✓"); }
-    else toast(mensagemFocus(d) || "A SEFAZ não aceitou o cancelamento");
+    salvarNFePedido(id, d, amb); toast("Nota cancelada ✓");
   } catch (e) { toast(e.message); }
   render(); desenharNFe(id);
 }
@@ -508,10 +583,7 @@ async function cceNFe(id) {
   if (t.trim().length < 15) { toast("A correção precisa ter pelo menos 15 letras"); return; }
   try {
     const d = await nfeApi("cce?ref=" + encodeURIComponent(n.ref), { metodo: "POST", corpo: { correcao: t.trim() } });
-    if (d.status === "autorizado" || d.ok) {
-      await salvarNFePedido(id, { cce: (n.cce || []).concat([{ texto: t.trim(), quando: new Date().toISOString() }]) }, amb);
-      toast("Carta de correção registrada ✓");
-    } else toast(mensagemFocus(d) || "A SEFAZ não aceitou a correção");
+    salvarNFePedido(id, d, amb); toast("Carta de correção registrada ✓");
   } catch (e) { toast(e.message); }
   render(); desenharNFe(id);
 }
@@ -527,7 +599,7 @@ async function completarClienteCnpj(cliId, pedId) {
     pode("endereco", [d.descricao_tipo_de_logradouro, d.logradouro].filter(Boolean).join(" "));
     pode("numero", d.numero); pode("bairro", d.bairro); pode("cidade", d.municipio);
     pode("uf", d.uf); pode("cep", d.cep); pode("complemento", d.complemento);
-    if (d.codigo_municipio_ibge) novo.ibge = String(d.codigo_municipio_ibge);
+    if (d.codigo_municipio_ibge && soDig(c.ibge).length !== 7) novo.ibge = String(d.codigo_municipio_ibge);
     if (!Object.keys(novo).length) { toast("Nada a completar — confira o cadastro"); return; }
     if (!confirm("Completar o cadastro com os dados da Receita?\n\n" + Object.entries(novo).map(([k, v]) => k + ": " + v).join("\n"))) return;
     if (!nuvemOk()) { toast("Precisa de internet"); return; }
@@ -540,80 +612,296 @@ async function completarClienteCnpj(cliId, pedId) {
 
 /* ---------- tela de configuracao (Menu › Nota Fiscal) ---------- */
 let filtroFiscalProd = "pendentes";
+let emitenteRascunho = null;
 function viewFiscal() {
   if (!ehAdmin) return `<div class="vazio">Somente o administrador.</div>`;
   const c = cfgFiscal();
   const st = nfeStatus;
   const opt = (obj, v) => Object.entries(obj).map(([k, t]) => `<option value="${k}" ${String(v) === k ? "selected" : ""}>${esc(t)}</option>`).join("");
-  const sits = c.regime === "3" ? SIT_NORMAL : SIT_SIMPLES;
+  const conectado = !!(st && st.ok);
+
   const conexao = `<div class="card">
-    <div style="font-weight:700;font-size:14px;margin-bottom:6px">🔐 Conexão com o emissor</div>
-    <div style="font-size:12px;color:#555;margin-bottom:8px">A senha da área fiscal fica só neste aparelho. O certificado digital fica guardado na Focus NFe, nunca aqui.</div>
-    <label class="lb">Senha da área fiscal</label>
-    <input class="inp" id="nfeChave" type="password" autocomplete="off" value="${esc(chaveFiscal())}" placeholder="a mesma cadastrada no Cloudflare"/>
-    <div class="row" style="margin-top:8px"><button class="btn btn-v btn-sm" style="flex:1" onclick="salvarChaveFiscal()">Salvar e testar</button>
-    ${chaveFiscal() ? `<button class="btn btn-r btn-sm" onclick="LS.set('nfe_chave','');nfeStatus=null;render()">Esquecer</button>` : ""}</div>
-    <div id="nfeConexao" style="margin-top:10px;font-size:13px">${st ? `${faixaAmbiente(st.ambiente)}CNPJ emitente: <b>${esc(st.cnpj || "não configurado")}</b><br>Token teste: ${st.tokenHomologacao ? "✓" : "✗"} · Token produção: ${st.tokenProducao ? "✓" : "✗"}` : ""}</div>
+    <div style="font-weight:700;font-size:14px;margin-bottom:6px">🔐 Servidor fiscal</div>
+    <div style="font-size:12px;color:#555;margin-bottom:8px">Emissor próprio da Eiko Vida (sem mensalidade). A senha fica só neste aparelho.</div>
+    <label class="lb">Endereço do servidor</label>
+    <input class="inp" id="nfeServidor" autocomplete="off" inputmode="url" value="${esc(servidorFiscal() || SERVIDOR_SUGERIDO)}" placeholder="${SERVIDOR_SUGERIDO}"/>
+    <label class="lb" style="margin-top:8px;display:block">Senha da área fiscal</label>
+    <div class="row"><input class="inp" id="nfeChave" type="password" autocomplete="off" value="${esc(chaveFiscal())}" placeholder="a mesma cadastrada no Netlify (NFE_CHAVE)" style="margin-top:0"/>
+    <button class="btn btn-o" onclick="gerarSenhaFiscal()">🎲 Gerar</button></div>
+    <div style="font-size:11px;color:#777;margin-top:4px">"Gerar" cria uma senha forte e copia: cole no Netlify na variável NFE_CHAVE.</div>
+    <div class="row" style="margin-top:8px"><button class="btn btn-v btn-sm" style="flex:1" onclick="salvarConexaoFiscal()">Salvar e conectar</button>
+    ${conectado ? `<button class="btn btn-g btn-sm" style="flex:1" onclick="testarSefaz()">Testar SEFAZ</button>` : ""}</div>
+    <div id="nfeConexao" style="margin-top:10px;font-size:13px">${conectado ? faixaAmbiente(st.ambiente) + (st.sefaz ? (st.sefaz.erro ? `<b style="color:#d33">SEFAZ: ${esc(st.sefaz.erro)}</b>` : `SEFAZ: <b>${esc(st.sefaz.cStat)} — ${esc(st.sefaz.xMotivo)}</b>`) : "") : ""}</div>
   </div>`;
+  if (!conectado) {
+    return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}<div class="card" style="font-size:13px;color:#555">Depois de conectar aparecem: certificado digital, dados da empresa, numeração, regras fiscais e NCM dos produtos.</div>`;
+  }
+
+  const ce = st.certificado;
+  const certificado = `<div class="card">
+    <div style="font-weight:700;font-size:14px;margin-bottom:6px">📜 Certificado digital A1</div>
+    ${ce ? `<div style="font-size:13px;margin-bottom:8px;${ce.vencido ? "color:#d33" : ""}"><b>${esc(ce.nome || "")}</b><br>CNPJ ${esc(ce.cnpj)} · válido até <b>${esc(new Date(ce.validoAte).toLocaleDateString("pt-BR"))}</b> (${ce.vencido ? "VENCIDO" : ce.diasRestantes + " dias"})</div>`
+      : `<div style="font-size:13px;color:#b45309;margin-bottom:8px">${esc(st.erroCert || "Nenhum certificado enviado.")}</div>`}
+    <div style="font-size:12px;color:#555;margin-bottom:6px">Arquivo .pfx (ou .p12) e a senha dele. Vai cifrado para o servidor fiscal da Eiko Vida; não fica no aparelho nem no Firebase.</div>
+    <input class="inp" id="nfeArqCert" type="file" accept=".pfx,.p12,application/x-pkcs12"/>
+    <input class="inp" id="nfeSenhaCert" type="password" autocomplete="off" placeholder="Senha do certificado" style="margin-top:6px"/>
+    <button class="btn btn-v btn-sm" style="width:100%;margin-top:8px" onclick="enviarCertificado()">${ce ? "Trocar certificado" : "Enviar certificado"}</button>
+  </div>`;
+
+  const e = emitenteRascunho || st.emitente || {};
+  const emitente = `<div class="card">
+    <div style="font-weight:700;font-size:14px;margin-bottom:6px">🏢 Empresa emitente</div>
+    <div class="row"><input class="inp" id="emCnpjF" placeholder="CNPJ" value="${esc(e.cnpj || (ce && ce.cnpj) || soDig((typeof empresa !== "undefined" && empresa.cnpj) || ""))}" style="margin-top:0"/>
+    <button class="btn btn-o" onclick="buscarEmitenteCnpj()">🔍 Receita</button></div>
+    <label class="lb" style="margin-top:8px;display:block">Razão social</label><input class="inp" id="emRazaoF" value="${esc(e.razao || "")}"/>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Nome fantasia</label><input class="inp" id="emFantF" value="${esc(e.fantasia || "")}"/></div>
+    <div><label class="lb">Inscrição estadual</label><input class="inp" id="emIeF" inputmode="numeric" value="${esc(e.ie || (typeof empresa !== "undefined" && empresa.ie) || "")}"/></div></div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Regime</label><select class="inp" id="emCrtF">${opt({ "1": "Simples Nacional", "2": "Simples - excesso de sublimite", "3": "Regime normal (Lucro Presumido ou Real)" }, e.crt || "1")}</select></div>
+    <div><label class="lb">Telefone</label><input class="inp" id="emFoneF" inputmode="tel" value="${esc(e.fone || "")}"/></div></div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">CEP</label><input class="inp" id="emCepF" inputmode="numeric" value="${esc(e.cep || "")}"/></div>
+    <div><label class="lb">Número</label><input class="inp" id="emNumF" value="${esc(e.numero || "")}"/></div></div>
+    <label class="lb" style="margin-top:8px;display:block">Rua</label><input class="inp" id="emRuaF" value="${esc(e.logradouro || "")}"/>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Complemento</label><input class="inp" id="emComplF" value="${esc(e.complemento || "")}"/></div>
+    <div><label class="lb">Bairro</label><input class="inp" id="emBairroF" value="${esc(e.bairro || "")}"/></div></div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Cidade</label><input class="inp" id="emCidadeF" value="${esc(e.xMun || "")}"/></div>
+    <div><label class="lb">UF</label><select class="inp" id="emUfF"><option value="">—</option>${UFS.map((u) => `<option ${e.uf === u ? "selected" : ""}>${u}</option>`).join("")}</select></div></div>
+    <label class="lb" style="margin-top:8px;display:block">Código IBGE do município (preenche sozinho)</label><input class="inp" id="emIbgeF" inputmode="numeric" value="${esc(e.cMun || "")}"/>
+    <div style="font-size:11px;color:#555;margin-top:6px">Regime normal: a nota sai com ICMS, PIS/COFINS e IBS/CBS calculados pelas regras fiscais abaixo (Lucro Presumido ou Real).</div>
+    <button class="btn btn-v btn-sm" style="width:100%;margin-top:10px" onclick="salvarEmitenteFiscal()">Salvar empresa emitente</button>
+  </div>`;
+
+  const num = st.numeracao || {};
+  const quadro = (amb, titulo, cor) => {
+    const x = num[amb] || {};
+    return `<div style="border:2px solid ${cor};border-radius:12px;padding:10px;margin-top:8px">
+      <div style="font-weight:800;color:${cor};font-size:13px">${titulo}</div>
+      <div class="fgrid" style="margin-top:6px"><div><label class="lb">Série</label><input class="inp" id="nsSerie_${amb}" inputmode="numeric" value="${esc(x.serie != null ? x.serie : 1)}"/></div>
+      <div><label class="lb">Próximo número</label><input class="inp" id="nsProx_${amb}" inputmode="numeric" value="${esc(x.proximo || "")}" placeholder="${amb === "producao" ? "último do Bling + 1" : "1"}"/></div></div>
+      <button class="btn btn-g btn-sm" style="width:100%;margin-top:8px" onclick="salvarNumeracaoFiscal('${amb}')">Salvar numeração de ${amb === "producao" ? "produção" : "teste"}</button>
+    </div>`;
+  };
+  const buracos = st.buracos || [];
+  const inut = (num.inutilizadas || []).filter((i) => i.ambiente === st.ambiente).slice(-5);
+  const numeracao = `<div class="card">
+    <div style="font-weight:700;font-size:14px;margin-bottom:4px">🔢 Numeração das notas</div>
+    <div style="font-size:12px;color:#555">Na virada para produção, olhe no Bling o número da <b>última</b> NF-e emitida e a série. Coloque aqui a mesma série e o número seguinte. Se o Bling continuar emitindo na mesma série, os números batem: o sistema pula sozinho número já usado, mas o certo é <b>parar de emitir pelo Bling</b> ou usar <b>outra série</b> aqui (ex.: série 2 começando no 1).</div>
+    ${quadro("producao", "PRODUÇÃO (valor fiscal)", "#15803d")}
+    ${quadro("homologacao", "TESTE (homologação)", "#b45309")}
+    ${buracos.length ? `<div style="margin-top:10px;font-size:13px;color:#d33"><b>Números reservados sem nota</b> (precisam ser inutilizados até o dia 10 do mês seguinte):
+      ${buracos.map((b) => `<div style="margin-top:4px">Série ${esc(b.serie)} nº ${esc(b.numero)} <button class="btn btn-r btn-sm" onclick="inutilizarNumero(${Number(b.serie)},${Number(b.numero)},${Number(b.numero)})">Inutilizar</button></div>`).join("")}</div>` : ""}
+    <div style="margin-top:10px;font-size:12px;color:#555"><b>Inutilizar faixa</b> (número pulado sem nota): série, de, até</div>
+    <div style="display:grid;grid-template-columns:1fr 1.4fr 1.4fr;gap:6px;margin-top:4px">
+      <input class="inp" id="inSerie" inputmode="numeric" placeholder="Série" style="margin:0"/><input class="inp" id="inIni" inputmode="numeric" placeholder="De" style="margin:0"/><input class="inp" id="inFim" inputmode="numeric" placeholder="Até" style="margin:0"/></div>
+    <button class="btn btn-r btn-sm" style="width:100%;margin-top:6px" onclick="inutilizarNumero(val('inSerie'),val('inIni'),val('inFim'))">Inutilizar na SEFAZ</button>
+    ${inut.length ? `<div style="margin-top:8px;font-size:11px;color:#555">Inutilizadas: ${inut.map((i) => "série " + esc(i.serie) + " " + esc(i.ini) + (i.fim !== i.ini ? "–" + esc(i.fim) : "")).join("; ")}</div>` : ""}
+  </div>`;
+
+  const normal = regimeNormal();
+  const blocoSimples = `
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">ICMS padrão (CSOSN)</label><select class="inp" id="fsSit">${opt(SIT_SIMPLES, c.icmsSit)}</select></div>
+    <div><label class="lb">CST PIS / COFINS</label><div class="row"><input class="inp" id="fsPis" inputmode="numeric" value="${esc(c.pisCst)}" style="margin-top:0"/><input class="inp" id="fsCof" inputmode="numeric" value="${esc(c.cofinsCst)}" style="margin-top:0"/></div></div></div>`;
+  const blocoNormal = `
+    <div style="margin-top:10px;padding:10px;border-radius:10px;background:#f4f7fb">
+    <div style="font-weight:700;font-size:13px">Regime normal</div>
+    <label class="lb" style="margin-top:6px;display:block">Tributação federal</label><select class="inp" id="fsTrib" onchange="trocarTribFederal(this.value)">${opt({ presumido: TRIB_FEDERAL.presumido.nome, real: TRIB_FEDERAL.real.nome }, c.tribFederal)}</select>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">ICMS padrão (CST)</label><select class="inp" id="fsCst">${opt(SIT_NORMAL, c.icmsCst)}</select></div>
+    <div><label class="lb">Alíquota interna ICMS %</label><input class="inp" id="fsAliq" inputmode="decimal" value="${esc(c.aliqInterna)}" placeholder="ex.: 20"/></div></div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">FCP / fundo de pobreza %</label><input class="inp" id="fsFcp" inputmode="decimal" value="${esc(c.fcp)}"/></div>
+    <div><label class="lb">Redução de base % (CST 20)</label><input class="inp" id="fsRed" inputmode="decimal" value="${esc(c.reducaoBase)}"/></div></div>
+    <div style="font-size:11px;color:#555;margin-top:4px">Outro estado: alíquota interestadual automática (12%, 7% ou 4% importado).</div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">CST PIS/COFINS</label><select class="inp" id="fsPisN">${opt({ "01": "01 - Tributável (alíquota básica)", "04": "04 - Monofásico (revenda)", "06": "06 - Alíquota zero" }, c.pisCstN)}</select></div>
+    <div><label class="lb">PIS % / COFINS %</label><div class="row"><input class="inp" id="fsPPis" inputmode="decimal" value="${esc(c.pPIS)}" style="margin-top:0"/><input class="inp" id="fsPCof" inputmode="decimal" value="${esc(c.pCOFINS)}" style="margin-top:0"/></div></div></div>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12px"><input type="checkbox" id="fsExcl" ${c.excluirIcms !== false ? "checked" : ""}/> Tirar o ICMS da base do PIS/COFINS (decisão do STF)</label>
+    <div style="font-weight:700;font-size:12px;margin-top:10px">IBS / CBS (reforma tributária)</div>
+    <div class="fgrid" style="margin-top:6px"><div><label class="lb">CST</label><input class="inp" id="fsIbsCst" inputmode="numeric" value="${esc(c.ibsCst)}"/></div>
+    <div><label class="lb">cClassTrib</label><input class="inp" id="fsClass" inputmode="numeric" value="${esc(c.cClassTrib)}"/></div></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:6px">
+      <div><label class="lb">IBS estado %</label><input class="inp" id="fsIbsUf" inputmode="decimal" value="${esc(c.pIBSUF)}" style="margin:0"/></div>
+      <div><label class="lb">IBS município %</label><input class="inp" id="fsIbsMun" inputmode="decimal" value="${esc(c.pIBSMun)}" style="margin:0"/></div>
+      <div><label class="lb">CBS %</label><input class="inp" id="fsCbs" inputmode="decimal" value="${esc(c.pCBS)}" style="margin:0"/></div></div>
+    <div style="font-size:11px;color:#555;margin-top:4px">2026 é ano de teste: CBS 0,9% e IBS 0,1% só informativos na nota. Atualizar com o contador quando as alíquotas mudarem.</div>
+    </div>`;
   const regras = `<div class="card">
-    <div style="font-weight:700;font-size:14px;margin-bottom:4px">📐 Regras fiscais padrão</div>
-    <div style="font-size:12px;color:#b45309;margin-bottom:8px">Valores sugeridos para comércio atacadista no Simples Nacional. <b>Confira cada campo com o contador</b> antes de ir para produção.</div>
-    <div class="fgrid"><div><label class="lb">UF da empresa</label><select class="inp" id="fsUf"><option value="">—</option>${UFS.map((u) => `<option ${c.ufEmitente === u ? "selected" : ""}>${u}</option>`).join("")}</select></div>
-    <div><label class="lb">Regime</label><select class="inp" id="fsReg">${opt({ "1": "Simples Nacional", "3": "Regime normal" }, c.regime)}</select></div></div>
-    <label class="lb" style="margin-top:8px;display:block">Natureza da operação</label><input class="inp" id="fsNat" value="${esc(c.natureza)}"/>
+    <div style="font-weight:700;font-size:14px;margin-bottom:4px">📐 Regras fiscais padrão · ${normal ? "regime normal" : "Simples Nacional"}</div>
+    <div style="font-size:12px;color:#b45309;margin-bottom:8px">Valores sugeridos para atacado. O regime vem da empresa emitente (acima). <b>Confira cada campo com o contador</b> antes de ir para produção.</div>
+    <label class="lb">Natureza da operação</label><input class="inp" id="fsNat" value="${esc(c.natureza)}"/>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">CFOP dentro do estado</label><input class="inp" id="fsC1" inputmode="numeric" value="${esc(c.cfopDentro)}"/></div>
     <div><label class="lb">CFOP outro estado</label><input class="inp" id="fsC2" inputmode="numeric" value="${esc(c.cfopFora)}"/></div></div>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">CFOP outro estado · não contribuinte</label><input class="inp" id="fsC3" inputmode="numeric" value="${esc(c.cfopForaNaoContrib)}"/></div>
-    <div><label class="lb">ICMS padrão (CSOSN/CST)</label><select class="inp" id="fsSit">${opt(sits, c.icmsSit)}</select></div></div>
+    <div><label class="lb">Origem</label><select class="inp" id="fsOri">${opt({ "0": "0 - Nacional", "1": "1 - Importação direta", "2": "2 - Importado no mercado interno" }, c.origem)}</select></div></div>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">CFOP com ST · dentro</label><input class="inp" id="fsC4" inputmode="numeric" value="${esc(c.cfopStDentro)}"/></div>
     <div><label class="lb">CFOP com ST · outro estado</label><input class="inp" id="fsC5" inputmode="numeric" value="${esc(c.cfopStFora)}"/></div></div>
-    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Origem</label><select class="inp" id="fsOri">${opt({ "0": "0 - Nacional", "1": "1 - Importação direta", "2": "2 - Importado no mercado interno" }, c.origem)}</select></div>
-    <div><label class="lb">Frete</label><select class="inp" id="fsFre">${opt({ "9": "9 - Sem frete", "0": "0 - Por conta do emitente (CIF)", "1": "1 - Por conta do cliente (FOB)" }, c.modalidadeFrete)}</select></div></div>
-    <div class="fgrid" style="margin-top:8px"><div><label class="lb">CST PIS</label><input class="inp" id="fsPis" inputmode="numeric" value="${esc(c.pisCst)}"/></div>
-    <div><label class="lb">CST COFINS</label><input class="inp" id="fsCof" inputmode="numeric" value="${esc(c.cofinsCst)}"/></div></div>
-    <label class="lb" style="margin-top:8px;display:block">Presença do comprador</label><select class="inp" id="fsPre">${opt({ "9": "9 - Não presencial (vendedor externo / WhatsApp)", "1": "1 - Presencial", "2": "2 - Internet" }, c.presenca)}</select>
-    <label class="lb" style="margin-top:8px;display:block">Informações complementares (saem em toda nota)</label><textarea class="inp" id="fsInf" rows="3">${esc(c.infCompl)}</textarea>
+    ${normal ? blocoNormal : blocoSimples}
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Frete</label><select class="inp" id="fsFre">${opt({ "9": "9 - Sem frete", "0": "0 - Por conta do emitente (CIF)", "1": "1 - Por conta do cliente (FOB)" }, c.modalidadeFrete)}</select></div>
+    <div><label class="lb">Presença do comprador</label><select class="inp" id="fsPre">${opt({ "9": "9 - Não presencial", "1": "1 - Presencial", "2": "2 - Internet" }, c.presenca)}</select></div></div>
+    <label class="lb" style="margin-top:8px;display:block">Informações complementares (saem em toda nota)</label><textarea class="inp" id="fsInf" rows="3">${esc(normal && /SIMPLES NACIONAL/.test(c.infCompl) ? "" : c.infCompl)}</textarea>
     <label style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;font-weight:700"><input type="checkbox" id="fsOk" ${c.conferido ? "checked" : ""}/> Regras conferidas pelo contador</label>
     <button class="btn btn-v" style="width:100%;margin-top:10px" onclick="salvarRegrasFiscais()">Salvar regras fiscais</button>
   </div>`;
 
+  const sits = sitsRegime();
   const ativos = produtos.filter((p) => p.ativo !== false && (p.marca || "EIKO VIDA") === "EIKO VIDA").sort((a, b) => String(a.nome || "").localeCompare(String(b.nome || "")));
   const semNcm = ativos.filter((p) => soDig(p.ncm).length !== 8);
-  const mostra = filtroFiscalProd === "pendentes" ? semNcm : ativos;
+  const monoSemCst = ativos.filter((p) => NCM_MONOFASICO.test(soDig(p.ncm)) && !p.pisCst);
+  const mostra = filtroFiscalProd === "pendentes" ? semNcm : filtroFiscalProd === "mono" ? monoSemCst : ativos;
   const linhas = mostra.slice(0, 200).map((p) => `<div style="border-bottom:1px solid #eee;padding:8px 0">
       <div style="font-size:13px;font-weight:700">${esc(p.nome || "")} <span style="color:#999;font-weight:400">${esc(p.codigo || "")}</span></div>
-      <div style="display:grid;grid-template-columns:1.3fr 1fr 1.4fr;gap:6px;margin-top:4px">
+      <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:6px;margin-top:4px">
         <input class="inp" style="margin:0;padding:8px;${soDig(p.ncm).length === 8 ? "" : "border-color:#d33"}" placeholder="NCM" inputmode="numeric" value="${esc(p.ncm || "")}" onchange="salvarFiscalProd('${p.id}','ncm',this.value)"/>
         <input class="inp" style="margin:0;padding:8px" placeholder="CEST" inputmode="numeric" value="${esc(p.cest || "")}" onchange="salvarFiscalProd('${p.id}','cest',this.value)"/>
         <select class="inp" style="margin:0;padding:8px" onchange="salvarFiscalProd('${p.id}','icmsSit',this.value)"><option value="">ICMS: padrão</option>${opt(sits, p.icmsSit || "")}</select>
+        <select class="inp" style="margin:0;padding:8px;${NCM_MONOFASICO.test(soDig(p.ncm)) && !p.pisCst ? "border-color:#f59e0b" : ""}" onchange="salvarFiscalProd('${p.id}','pisCst',this.value)"><option value="">PIS/COFINS: padrão</option>${opt(PIS_PROD, p.pisCst || "")}</select>
       </div></div>`).join("");
   const prods = `<div class="card">
     <div style="font-weight:700;font-size:14px;margin-bottom:4px">📦 Dados fiscais dos produtos</div>
-    <div style="font-size:12px;color:#555;margin-bottom:8px">${semNcm.length ? `<b style="color:#d33">${semNcm.length}</b> produto(s) sem NCM — sem NCM a nota não sai.` : "Todos os produtos ativos têm NCM ✓"} O NCM e o CEST de cada produto vêm da nota de compra do fornecedor ou do contador. Salva sozinho ao sair do campo.</div>
+    <div style="font-size:12px;color:#555;margin-bottom:8px">${semNcm.length ? `<b style="color:#d33">${semNcm.length}</b> produto(s) sem NCM — sem NCM a nota não sai.` : "Todos os produtos ativos têm NCM ✓"} O NCM e o CEST vêm da nota de compra do fornecedor, do Bling ou do contador. Salva sozinho ao sair do campo.</div>
+    ${monoSemCst.length ? `<div style="font-size:12px;color:#b45309;margin-bottom:8px"><b>${monoSemCst.length}</b> produto(s) com NCM de cosmético/higiene (3303, 3304, 3305, 3307…), que costumam ser <b>PIS/COFINS monofásico</b>: na revenda, alíquota zero. Confirme com o contador e marque "04 - Monofásico".</div>` : ""}
     <div class="chips"><button class="chip ${filtroFiscalProd === "pendentes" ? "on" : ""}" onclick="filtroFiscalProd='pendentes';render()">Sem NCM (${semNcm.length})</button>
+    <button class="chip ${filtroFiscalProd === "mono" ? "on" : ""}" onclick="filtroFiscalProd='mono';render()">Monofásico? (${monoSemCst.length})</button>
     <button class="chip ${filtroFiscalProd === "todos" ? "on" : ""}" onclick="filtroFiscalProd='todos';render()">Todos (${ativos.length})</button></div>
     ${linhas || '<div style="font-size:13px;color:var(--cinza);padding:8px 0">Nada pendente.</div>'}
   </div>`;
-  return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${regras}${prods}`;
+
+  const mesAtual = new Date().toISOString().slice(0, 7);
+  const contador = `<div class="card">
+    <div style="font-weight:700;font-size:14px;margin-bottom:4px">🗃️ XMLs para o contador</div>
+    <div style="font-size:12px;color:#555;margin-bottom:8px">Os XML ficam guardados no servidor fiscal (guarda obrigatória de 5 anos). Todo mês, baixe o ZIP e mande para o contador — serve também de cópia de segurança.</div>
+    <div class="row"><input class="inp" id="nfeMesZip" type="month" value="${mesAtual}" style="margin-top:0"/>
+    <button class="btn btn-v" onclick="baixarZipMes()">Baixar ZIP</button></div>
+  </div>`;
+
+  return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${certificado}${emitente}${numeracao}${regras}${prods}${contador}`;
 }
-async function salvarChaveFiscal() {
+
+function gerarSenhaFiscal() {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const r = new Uint32Array(24); crypto.getRandomValues(r);
+  const s = Array.from(r, (n) => abc[n % abc.length]).join("");
+  const el = document.getElementById("nfeChave"); if (el) { el.type = "text"; el.value = s; }
+  const ok = () => toast("Senha gerada e copiada ✓ Cole no Netlify (NFE_CHAVE) e depois toque em Salvar e conectar");
+  try { navigator.clipboard.writeText(s).then(ok, () => toast("Senha gerada — copie o campo e cole no Netlify")); } catch (e) { toast("Senha gerada — copie o campo e cole no Netlify"); }
+}
+async function salvarConexaoFiscal() {
+  const s = String(val("nfeServidor") || "").trim().replace(/\/+$/, "");
   const v = String(val("nfeChave") || "").trim();
+  if (!/^https:\/\/[^\s]+$/.test(s)) { toast("Endereço do servidor precisa começar com https://"); return; }
   if (v.length < 16) { toast("A senha tem no mínimo 16 caracteres"); return; }
-  LS.set("nfe_chave", v);
-  const el = document.getElementById("nfeConexao"); if (el) el.textContent = "Testando…";
+  LS.set("nfe_servidor", s); LS.set("nfe_chave", v);
+  if (nuvemOk() && (fiscalCfg || {}).servidor !== s) db.ref("config/fiscal/servidor").set(s);
+  const el = document.getElementById("nfeConexao"); if (el) el.textContent = "Conectando…";
   try { await nfeAtualizarStatus(); toast("Conectado ✓"); render(); }
-  catch (e) { if (el) el.innerHTML = `<b style="color:#d33">${esc(e.message)}</b>`; }
+  catch (e) { nfeStatus = null; if (el) el.innerHTML = `<b style="color:#d33">${esc(e.message)}</b>`; }
+}
+async function testarSefaz() {
+  const el = document.getElementById("nfeConexao"); if (el) el.textContent = "Perguntando à SEFAZ…";
+  try { await nfeAtualizarStatus(true); render(); } catch (e) { if (el) el.innerHTML = `<b style="color:#d33">${esc(e.message)}</b>`; }
+}
+function lerArquivoBase64(f) {
+  return new Promise((ok, erro) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1] || ""); r.onerror = () => erro(new Error("Não consegui ler o arquivo")); r.readAsDataURL(f); });
+}
+async function enviarCertificado() {
+  const inp = document.getElementById("nfeArqCert");
+  const f = inp && inp.files && inp.files[0];
+  if (!f) { toast("Escolha o arquivo .pfx do certificado"); return; }
+  if (f.size > 50000) { toast("Arquivo grande demais para ser um certificado A1"); return; }
+  const senha = String((document.getElementById("nfeSenhaCert") || {}).value || "");
+  try {
+    toast("Enviando certificado…");
+    const d = await nfeApi("certificado", { metodo: "POST", corpo: { pfxBase64: await lerArquivoBase64(f), senha } });
+    toast("Certificado guardado ✓ (CNPJ " + d.certificado.cnpj + ")");
+    await nfeAtualizarStatus(); render();
+  } catch (e) { toast(e.message); }
+}
+async function buscarEmitenteCnpj() {
+  const cnpj = soDig(val("emCnpjF"));
+  if (cnpj.length !== 14) { toast("CNPJ deve ter 14 dígitos"); return; }
+  toast("Buscando CNPJ…");
+  try {
+    const r = await fetch("https://brasilapi.com.br/api/cnpj/v1/" + cnpj);
+    if (!r.ok) throw new Error();
+    const d = await r.json();
+    emitenteRascunho = Object.assign({}, nfeStatus && nfeStatus.emitente, {
+      cnpj, razao: d.razao_social || "", fantasia: d.nome_fantasia || "",
+      ie: soDig(val("emIeF")), crt: d.opcao_pelo_simples === false ? "" : "1",
+      logradouro: [d.descricao_tipo_de_logradouro, d.logradouro].filter(Boolean).join(" "), numero: d.numero || "", complemento: d.complemento || "",
+      bairro: d.bairro || "", xMun: d.municipio || "", uf: d.uf || "", cep: soDig(d.cep), cMun: String(d.codigo_municipio_ibge || ""),
+      fone: soDig(d.ddd_telefone_1 || ""),
+    });
+    if (d.opcao_pelo_simples === false) toast("Atenção: a Receita indica que a empresa NÃO é do Simples Nacional");
+    else toast("Dados preenchidos ✓ — confira e salve");
+    render();
+  } catch (e) { toast("CNPJ não encontrado na Receita"); }
+}
+async function salvarEmitenteFiscal() {
+  const d = {
+    cnpj: soDig(val("emCnpjF")), razao: val("emRazaoF"), fantasia: val("emFantF"), ie: soDig(val("emIeF")), crt: val("emCrtF"),
+    fone: soDig(val("emFoneF")), cep: soDig(val("emCepF")), numero: val("emNumF"), logradouro: val("emRuaF"), complemento: val("emComplF"),
+    bairro: val("emBairroF"), xMun: val("emCidadeF"), uf: val("emUfF"), cMun: soDig(val("emIbgeF")),
+  };
+  if (d.cMun.length !== 7 && d.xMun && d.uf) { try { d.cMun = await codigoIbge(d.xMun, d.uf); } catch (e) {} }
+  try {
+    await nfeApi("emitente", { metodo: "POST", corpo: d });
+    emitenteRascunho = null; toast("Empresa emitente salva ✓");
+    await nfeAtualizarStatus(); render();
+  } catch (e) { emitenteRascunho = d; toast(e.message); render(); }
+}
+async function salvarNumeracaoFiscal(amb) {
+  const serie = parseInt(soDig(val("nsSerie_" + amb)) || "0", 10), proximo = parseInt(soDig(val("nsProx_" + amb)) || "0", 10);
+  if (!proximo) { toast("Informe o próximo número"); return; }
+  if (amb === "producao" && !confirm("Produção: a próxima NF-e com valor fiscal sairá com o número " + proximo + " da série " + serie + ".\n\nConfira no Bling: o último número emitido nessa série precisa ser " + (proximo - 1) + ".\n\nConfirmar?")) return;
+  try { await nfeApi("numeracao", { metodo: "POST", corpo: { ambiente: amb, serie, proximo } }); toast("Numeração salva ✓"); await nfeAtualizarStatus(); render(); }
+  catch (e) { toast(e.message); }
+}
+async function inutilizarNumero(serie, ini, fim) {
+  serie = parseInt(serie, 10); ini = parseInt(ini, 10); fim = parseInt(fim || ini, 10);
+  if (isNaN(serie) || !(ini > 0) || !(fim >= ini)) { toast("Informe série, de e até"); return; }
+  const j = prompt("Motivo da inutilização (mínimo 15 letras). Ex.: Numeracao pulada por falha no sistema emissor", "Numeracao pulada por falha no sistema emissor");
+  if (j === null) return;
+  if (!confirm("Inutilizar na SEFAZ a série " + serie + ", números " + ini + (fim !== ini ? " a " + fim : "") + "? Esses números nunca mais poderão ser usados.")) return;
+  try { const d = await nfeApi("inutilizar", { metodo: "POST", corpo: { serie, ini, fim, justificativa: j } }); toast("Inutilização homologada ✓ " + (d.nProt || "")); await nfeAtualizarStatus(); render(); }
+  catch (e) { toast(e.message); }
+}
+async function baixarZipMes() {
+  const mes = val("nfeMesZip");
+  if (!/^\d{4}-\d{2}$/.test(mes)) { toast("Escolha o mês"); return; }
+  toast("Preparando ZIP…");
+  try {
+    const r = await nfeApi("zip?mes=" + mes + "&ambiente=" + nfeAmb(), { bruto: true });
+    const qtd = r.headers.get("x-quantidade");
+    baixarArquivo(await r.blob(), "NFe-EikoVida-" + mes + ".zip");
+    toast((qtd || "0") + " nota(s) no ZIP");
+  } catch (e) { toast(e.message); }
+}
+function trocarTribFederal(v) {
+  const t = TRIB_FEDERAL[v]; if (!t) return;
+  const a = document.getElementById("fsPPis"), b = document.getElementById("fsPCof");
+  if (a) a.value = t.pPIS; if (b) b.value = t.pCOFINS;
 }
 function salvarRegrasFiscais() {
-  const o = {
-    ufEmitente: val("fsUf"), regime: val("fsReg"), natureza: val("fsNat") || FISCAL_PADRAO.natureza,
+  const c = cfgFiscal();
+  const num = (id, padrao) => { const el = document.getElementById(id); return el ? String(el.value || "").replace(",", ".").trim() : padrao; };
+  const o = Object.assign({}, c, {
+    natureza: val("fsNat") || FISCAL_PADRAO.natureza,
     cfopDentro: soDig(val("fsC1")), cfopFora: soDig(val("fsC2")), cfopForaNaoContrib: soDig(val("fsC3")),
     cfopStDentro: soDig(val("fsC4")), cfopStFora: soDig(val("fsC5")),
-    icmsSit: val("fsSit"), origem: val("fsOri"), modalidadeFrete: val("fsFre"),
-    pisCst: soDig(val("fsPis")).padStart(2, "0"), cofinsCst: soDig(val("fsCof")).padStart(2, "0"),
-    presenca: val("fsPre"), infCompl: val("fsInf"),
+    origem: val("fsOri"), modalidadeFrete: val("fsFre"), presenca: val("fsPre"), infCompl: val("fsInf"),
     conferido: !!(document.getElementById("fsOk") || {}).checked,
-  };
+    servidor: (fiscalCfg || {}).servidor || servidorFiscal(),
+  });
+  if (document.getElementById("fsSit")) {
+    o.icmsSit = val("fsSit");
+    o.pisCst = soDig(val("fsPis")).padStart(2, "0"); o.cofinsCst = soDig(val("fsCof")).padStart(2, "0");
+  }
+  if (document.getElementById("fsCst")) {
+    Object.assign(o, {
+      tribFederal: val("fsTrib"), icmsCst: val("fsCst"), aliqInterna: num("fsAliq", c.aliqInterna), fcp: num("fsFcp", c.fcp) || "0",
+      reducaoBase: num("fsRed", c.reducaoBase) || "0", pisCstN: val("fsPisN"), pPIS: num("fsPPis", c.pPIS), pCOFINS: num("fsPCof", c.pCOFINS),
+      excluirIcms: !!(document.getElementById("fsExcl") || {}).checked,
+      ibsCst: soDig(val("fsIbsCst")).padStart(3, "0"), cClassTrib: soDig(val("fsClass")).padStart(6, "0"),
+      pIBSUF: num("fsIbsUf", c.pIBSUF), pIBSMun: num("fsIbsMun", c.pIBSMun), pCBS: num("fsCbs", c.pCBS),
+    });
+    if (["00", "20"].includes(o.icmsCst) && !(Number(o.aliqInterna) > 0)) { toast("Informe a alíquota interna de ICMS"); return; }
+  }
   const ruins = ["cfopDentro", "cfopFora", "cfopForaNaoContrib", "cfopStDentro", "cfopStFora"].filter((k) => !/^\d{4}$/.test(o[k]));
   if (ruins.length) { toast("CFOP precisa ter 4 dígitos"); return; }
   if (!nuvemOk()) { toast("Precisa de internet para salvar"); return; }
@@ -630,3 +918,13 @@ function salvarFiscalProd(id, campo, valor) {
   const p = produtos.find((x) => x.id === id); if (p) p[campo] = v;
   db.ref("produtos/" + id).update({ [campo]: v || null }).then(() => toast("Salvo ✓")).catch(() => toast("Não foi possível salvar"));
 }
+
+// ao abrir a tela fiscal, ja conecta sozinho se houver servidor e senha neste aparelho
+(function () {
+  const irOrig = typeof irPara === "function" ? irPara : null;
+  if (!irOrig) return;
+  window.irPara = function (v) {
+    irOrig(v);
+    if (v === "fiscal" && ehAdmin && chaveFiscal() && servidorFiscal() && !nfeStatus) nfeAtualizarStatus().then(() => { if (viewAtual === "fiscal") render(); }).catch(() => {});
+  };
+})();

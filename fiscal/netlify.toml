@@ -1,0 +1,16 @@
+# Servidor fiscal da Eiko Vida no Netlify (plano gratuito).
+# No Netlify: Base directory = fiscal
+[build]
+  publish = "public"
+  command = "echo servidor fiscal"
+  # so publica de novo quando algo dentro de fiscal/ mudar (cada publicacao gasta creditos do plano gratis)
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ."
+
+[functions]
+  node_bundler = "esbuild"
+  directory = "netlify/functions"
+  # node-forge e CommonJS: vai inteiro, sem empacotar (evita "Dynamic require ... not supported")
+  external_node_modules = ["node-forge"]
+
+[build.environment]
+  NODE_VERSION = "22"

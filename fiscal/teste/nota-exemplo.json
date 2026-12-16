@@ -1,0 +1,28 @@
+{
+ "natureza_operacao": "Venda de mercadoria",
+ "local_destino": 1, "consumidor_final": 0, "presenca_comprador": 9, "indicador_intermediario": 0,
+ "nome_destinatario": "LOJA TESTE & CIA LTDA", "cnpj_destinatario": "11222333000181",
+ "indicador_inscricao_estadual_destinatario": 1, "inscricao_estadual_destinatario": "161234567",
+ "logradouro_destinatario": "Rua A", "numero_destinatario": "10", "complemento_destinatario": "Sala 2",
+ "bairro_destinatario": "Centro", "municipio_destinatario": "João Pessoa", "codigo_municipio_destinatario": "2507507",
+ "uf_destinatario": "PB", "cep_destinatario": "58000000", "pais_destinatario": "Brasil",
+ "telefone_destinatario": "83999998888", "email_destinatario": "a@b.com",
+ "modalidade_frete": 9,
+ "formas_pagamento": [{ "indicador_pagamento": "1", "forma_pagamento": "15", "valor_pagamento": 75 }],
+ "duplicatas": [
+  { "numero": "001", "data_vencimento": "2027-01-22", "valor": 25 },
+  { "numero": "002", "data_vencimento": "2027-01-29", "valor": 25 },
+  { "numero": "003", "data_vencimento": "2027-02-05", "valor": 25 }],
+ "numero_fatura": "1050", "valor_original_fatura": 75, "valor_liquido_fatura": 75,
+ "informacoes_adicionais_contribuinte": "DOCUMENTO EMITIDO POR ME OU EPP OPTANTE PELO SIMPLES NACIONAL. Pedido nº 1050.",
+ "items": [
+  { "numero_item": 1, "codigo_produto": "700120", "descricao": "HIDRATANTE CORPORAL", "cfop": "5405", "codigo_ncm": "33049910",
+    "unidade_comercial": "UN", "quantidade_comercial": 2, "valor_unitario_comercial": 25, "valor_bruto": 50,
+    "icms_origem": "0", "icms_situacao_tributaria": "500", "pis_situacao_tributaria": "49", "cofins_situacao_tributaria": "49",
+    "cest": "2003500", "valor_desconto": 3.7 },
+  { "numero_item": 2, "codigo_produto": "700101", "descricao": "OLEO DE COCO 200ML", "cfop": "5102", "codigo_ncm": "15131900",
+    "unidade_comercial": "UN", "quantidade_comercial": 3, "valor_unitario_comercial": 10.333, "valor_bruto": 31,
+    "icms_origem": "0", "icms_situacao_tributaria": "102", "pis_situacao_tributaria": "49", "cofins_situacao_tributaria": "49",
+    "codigo_barras_comercial": "7891234567895", "valor_desconto": 2.3 }
+ ]
+}
