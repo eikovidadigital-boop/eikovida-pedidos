@@ -743,6 +743,7 @@ function viewFiscal() {
     <input class="inp" id="nfeServidor" autocomplete="off" inputmode="url" value="${esc(servidorFiscal() || SERVIDOR_SUGERIDO)}" placeholder="${SERVIDOR_SUGERIDO}"/>
     <label class="lb" style="margin-top:8px;display:block">Senha da área fiscal</label>
     <div class="row"><input class="inp" id="nfeChave" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore value="${esc(chaveFiscal())}" placeholder="a mesma cadastrada no Netlify (NFE_CHAVE)" style="margin-top:0"/>
+    <button class="btn btn-g btn-sm" type="button" id="nfeChaveOlho" style="flex:0 0 auto" onclick="alternarSenhaFiscal()">👁 Mostrar</button>
     <button class="btn btn-o" onclick="gerarSenhaFiscal()">🎲 Gerar</button></div>
     <div style="font-size:11px;color:#777;margin-top:4px">"Gerar" cria uma senha forte e copia: cole no Netlify na variável NFE_CHAVE.</div>
     <div class="row" style="margin-top:8px"><button class="btn btn-v btn-sm" style="flex:1" onclick="salvarConexaoFiscal()">Salvar e conectar</button>
@@ -907,8 +908,16 @@ function gerarSenhaFiscal() {
   const r = new Uint32Array(24); crypto.getRandomValues(r);
   const s = Array.from(r, (n) => abc[n % abc.length]).join("");
   const el = document.getElementById("nfeChave"); if (el) { el.type = "text"; el.value = s; }
+  const olho = document.getElementById("nfeChaveOlho"); if (olho) olho.textContent = "🙈 Ocultar";
   const ok = () => toast("Senha gerada e copiada ✓ Cole no Netlify (NFE_CHAVE) e depois toque em Salvar e conectar");
   try { navigator.clipboard.writeText(s).then(ok, () => toast("Senha gerada — copie o campo e cole no Netlify")); } catch (e) { toast("Senha gerada — copie o campo e cole no Netlify"); }
+}
+// mostra/oculta a senha da area fiscal guardada neste aparelho (nada sai do aparelho)
+function alternarSenhaFiscal() {
+  const i = document.getElementById("nfeChave"), b = document.getElementById("nfeChaveOlho");
+  if (!i) return;
+  i.type = i.type === "password" ? "text" : "password";
+  if (b) b.textContent = i.type === "password" ? "👁 Mostrar" : "🙈 Ocultar";
 }
 async function salvarConexaoFiscal() {
   const s = String(val("nfeServidor") || "").trim().replace(/\/+$/, "");
