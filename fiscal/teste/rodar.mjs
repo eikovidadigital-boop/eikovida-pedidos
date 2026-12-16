@@ -171,6 +171,24 @@ srv.listen(0, async () => {
     await svcDepois.zipMes({ mes: mesNotas, ambiente: "homologacao" });
     const stDepois2 = await svcDepois.status({});
     ok(!stDepois2.backup.pendentes.includes(mesNotas) && stDepois2.backup.ultimo === mesNotas, "depois de baixar o ZIP o aviso some");
+
+    // botao de ambiente: NFE_AMBIENTE=producao libera; o app escolhe; homologacao no Netlify trava
+    ok(st.producaoLiberada === false && (await svc.ambienteAtual()) === "homologacao", "com NFE_AMBIENTE=homologacao o servidor fica em homologacao");
+    erro = "";
+    try { await svc.trocarAmbiente({ ambiente: "producao" }); } catch (e) { erro = e.message; }
+    ok(/não está liberada/.test(erro), "botao nao vira producao se o Netlify nao liberou");
+    const armP = armazemMemoria();
+    for (const k of await arm.list("cofre/")) await armP.setText(k, await arm.getText(k));
+    const svcP = criarServico({ arm: armP, env: { ...env, NFE_AMBIENTE: "producao" }, sefazBase: "https://localhost:" + porta, caExtra: [] });
+    ok((await svcP.ambienteAtual()) === "producao", "NFE_AMBIENTE=producao sem escolha gravada: producao");
+    const h = await svcP.trocarAmbiente({ ambiente: "homologacao" });
+    ok(h.ambiente === "homologacao" && h.producaoLiberada === true, "botao volta para homologacao sem novo deploy");
+    erro = "";
+    try { await svcP.trocarAmbiente({ ambiente: "producao" }); } catch (e) { erro = e.message; }
+    ok(/próximo número de produção/.test(erro), "botao nao vira producao sem numeracao de producao");
+    await svcP.salvarNumeracao({ ambiente: "producao", serie: 1, proximo: 525 });
+    const p2 = await svcP.trocarAmbiente({ ambiente: "producao" });
+    ok(p2.ambiente === "producao", "botao vira producao com numeracao informada");
   } catch (e) {
     console.error("ERRO", e);
     process.exitCode = 1;

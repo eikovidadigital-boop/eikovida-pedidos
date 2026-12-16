@@ -823,6 +823,17 @@ function viewFiscal() {
     <button class="btn btn-v btn-sm" style="width:100%;margin-top:10px" onclick="salvarEmitenteFiscal()">Salvar empresa emitente</button>
   </div>`;
 
+  const emProd = st.ambiente === "producao";
+  const ambienteCard = `<div class="card">
+    <div style="font-weight:700;font-size:14px;margin-bottom:6px">🔀 Ambiente da nota</div>
+    ${faixaAmbiente(st.ambiente)}
+    ${emProd ? `<div style="font-size:12px;color:#555;margin-bottom:8px">Toda nota emitida agora vale na SEFAZ. Para testar sem valor fiscal, volte para homologação.</div>
+      <button class="btn btn-g btn-sm" style="width:100%" onclick="trocarAmbienteFiscal('homologacao')">Voltar para homologação (teste)</button>`
+    : st.producaoLiberada ? `<div style="font-size:12px;color:#555;margin-bottom:8px">Em homologação as notas são de teste, sem valor fiscal.</div>
+      <button class="btn btn-v btn-sm" style="width:100%" onclick="trocarAmbienteFiscal('producao')">Mudar para produção (valor fiscal)</button>`
+    : `<div style="font-size:12px;color:#555">Produção ainda não liberada no servidor: no Netlify, a variável NFE_AMBIENTE precisa estar como producao (e um novo deploy).</div>`}
+  </div>`;
+
   const num = st.numeracao || {};
   const quadro = (amb, titulo, cor) => {
     const x = num[amb] || {};
@@ -931,7 +942,7 @@ function viewFiscal() {
   </div>`;
 
   setTimeout(limparSenhaCertAuto, 300); setTimeout(limparSenhaCertAuto, 1500);
-  return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${avisoBackup}${certificado}${emitente}${numeracao}${regras}${prods}${contador}`;
+  return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${ambienteCard}${avisoBackup}${certificado}${emitente}${numeracao}${regras}${prods}${contador}`;
 }
 
 function gerarSenhaFiscal() {
@@ -1034,6 +1045,17 @@ async function salvarNumeracaoFiscal(amb) {
   if (!proximo) { toast("Informe o próximo número"); return; }
   if (amb === "producao" && !confirm("Produção: a próxima NF-e com valor fiscal sairá com o número " + proximo + " da série " + serie + ".\n\nConfira no Bling: o último número emitido nessa série precisa ser " + (proximo - 1) + ".\n\nConfirmar?")) return;
   try { await nfeApi("numeracao", { metodo: "POST", corpo: { ambiente: amb, serie, proximo } }); toast("Numeração salva ✓"); await nfeAtualizarStatus(); render(); }
+  catch (e) { toast(e.message); }
+}
+async function trocarAmbienteFiscal(amb) {
+  if (!ehAdmin) { toast("Somente o administrador"); return; }
+  if (amb === "producao") {
+    const c = cfgFiscal(), n = (nfeStatus && nfeStatus.numeracao && nfeStatus.numeracao.producao) || {};
+    if (!c.conferido) { toast("Antes, marque \"Regras conferidas pelo contador\" em Regras fiscais"); return; }
+    if (!(Number(n.proximo) >= 1)) { toast("Antes, informe a série e o próximo número de produção em Numeração"); return; }
+    if (!confirm("Mudar para PRODUÇÃO?\n\nA partir de agora toda NF-e emitida vale na SEFAZ (série " + n.serie + ", próximo número " + n.proximo + ").\nNota errada só se corrige com carta de correção ou cancelamento em até 24 horas.")) return;
+  } else if (!confirm("Voltar para HOMOLOGAÇÃO (teste)?\n\nAs próximas notas saem sem valor fiscal, na série de teste.")) return;
+  try { await nfeApi("ambiente", { metodo: "POST", corpo: { ambiente: amb } }); await nfeAtualizarStatus(); toast(nfeAmb() === "producao" ? "Emissor em PRODUÇÃO ✓" : "Emissor em HOMOLOGAÇÃO ✓"); render(); }
   catch (e) { toast(e.message); }
 }
 async function inutilizarNumero(serie, ini, fim) {
