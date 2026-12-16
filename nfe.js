@@ -364,6 +364,7 @@ async function abrirNFe(id) {
   if (!ehAdmin) { toast("Somente o administrador"); return; }
   if (typeof fecharSheet === "function") fecharSheet();
   const o = pedidos.find((x) => x.id === id); if (!o) return;
+  nfeAbertoId = id;
   if (o._pendente) { toast("Pedido ainda não sincronizado"); return; }
   caixaNFe("Nota fiscal · pedido " + esc(o.numero || ""), esc(o.cliente || ""), `<div style="text-align:center;padding:20px;color:var(--cinza)">Conferindo…</div>`);
   if (!chaveFiscal() || !servidorFiscal()) {
@@ -459,6 +460,10 @@ function desenharNFe(id) {
       <div style="font-size:18px;font-weight:800;margin-top:6px">${brl(m.total)}</div>
       ${nota.duplicatas ? `<div style="font-size:12px;color:#555">${nota.duplicatas.length} duplicata(s): ${nota.duplicatas.map((d) => dataBr(d.data_vencimento + "T12:00:00")).join(", ")}</div>` : ""}
       ${n && n.numero && n.status === "rejeitada" ? `<div style="font-size:12px;color:#555;margin-top:4px">Sai com o nº ${esc(n.numero)} (série ${esc(n.serie)})</div>` : prox && prox.proximo ? `<div style="font-size:12px;color:#555;margin-top:4px">Próximo número: ${esc(prox.proximo)} (série ${esc(prox.serie)})</div>` : ""}</div>`;
+  if (soDig(nota.cnpj_destinatario).length === 14) {
+    const cc = cadCache[soDig(nota.cnpj_destinatario) + "-" + nota.uf_destinatario];
+    h += `<div class="card" id="nfeCadBox" style="font-size:13px">${cc ? htmlCadastro(cc.r, m.cli, nota) : `<button class="btn btn-g btn-sm" style="width:100%" onclick="conferirIeSefaz('${id}')">🔎 Conferir inscrição estadual do cliente na SEFAZ</button>`}</div>`;
+  }
   if (m.avisos.length) h += `<div class="card" style="background:#fffbeb;border-color:#f59e0b"><b style="font-size:13px">Atenção</b><ul style="margin:6px 0 0 18px;padding:0;font-size:12px">${m.avisos.map((x) => `<li style="margin:3px 0">${esc(x)}</li>`).join("")}</ul></div>`;
   h += `<button class="btn btn-v" style="width:100%" id="btnEmitirNFe" onclick="emitirNFe('${id}')">🧾 ${amb === "producao" ? "Emitir NF-e" : "Emitir NF-e de teste"}</button>`;
   el.innerHTML = h;
@@ -485,11 +490,77 @@ function salvarNFePedido(id, d, amb) {
   return novo;
 }
 
+// ---------- consulta da IE do cliente na SEFAZ (evita rejeicao 232 e nota denegada) ----------
+const cadCache = {};
+let nfeAbertoId = null;
+async function cadastroSefaz(cnpj, uf) {
+  const k = soDig(cnpj) + "-" + uf, c = cadCache[k];
+  if (c && Date.now() - c.t < 3600000) return c.r;
+  const r = await nfeApi("cadastro?uf=" + encodeURIComponent(uf) + "&doc=" + soDig(cnpj));
+  if (r.disponivel) cadCache[k] = { t: Date.now(), r };
+  return r;
+}
+function htmlCadastro(r, cli, nota) {
+  if (!r.disponivel) return `<b>Inscrição estadual na SEFAZ:</b> ${esc(r.mensagem || "consulta indisponível")}`;
+  if (!r.lista || !r.lista.length) return `<b>SEFAZ-${esc(r.uf)}:</b> CNPJ sem inscrição estadual no estado (${esc(r.xMotivo || "")}). Pode emitir como não contribuinte.`;
+  const ieCad = soDig(cli && cli.ie);
+  const linhas = r.lista.map((x) => {
+    const ok = x.situacao === "1";
+    const igual = ieCad && soDig(x.ie) === ieCad;
+    return `<div style="margin-top:6px;padding:6px;border-radius:8px;background:${ok ? "#f0fdf4" : "#fff5f5"}">
+      IE <b>${esc(x.ie)}</b> · <b style="color:${ok ? "#15803d" : "#d33"}">${ok ? "habilitada" : "NÃO habilitada (suspensa, baixada ou inapta)"}</b>${x.regime ? " · " + esc(x.regime) : ""}
+      <div style="font-size:11px;color:#555">${esc(x.nome || "")}${x.municipio ? " · " + esc(x.municipio) : ""}</div>
+      ${ok && !igual && cli && cli.id ? `<button class="btn btn-v btn-sm" style="margin-top:6px" onclick="usarIeSefaz('${esc(cli.id)}','${esc(soDig(x.ie))}')">Usar esta IE no cadastro do cliente</button>` : igual ? `<div style="font-size:11px;color:#15803d;margin-top:2px">✓ igual ao cadastro</div>` : ""}</div>`;
+  }).join("");
+  const nenhumaAtiva = !r.ativas || !r.ativas.length;
+  return `<b>Inscrição estadual na SEFAZ-${esc(r.uf)}</b>${linhas}${nenhumaAtiva ? `<div style="color:#d33;margin-top:6px"><b>Nenhuma IE habilitada:</b> se emitir com IE, a SEFAZ <b>denega</b> a nota (o número fica perdido). Fale com o cliente/contador antes.</div>` : ""}`;
+}
+async function conferirIeSefaz(id) {
+  const o = pedidos.find((x) => x.id === id); const box = document.getElementById("nfeCadBox");
+  const m = montarNota(o); const nota = m.nota || {};
+  if (box) box.innerHTML = "Consultando a SEFAZ…";
+  try { const r = await cadastroSefaz(nota.cnpj_destinatario, nota.uf_destinatario); if (box) box.innerHTML = htmlCadastro(r, m.cli, nota); }
+  catch (e) { if (box) box.innerHTML = `<b style="color:#d33">${esc(e.message)}</b>`; }
+}
+function salvarIeCliente(cli, ie) {
+  cli.ie = ie;
+  if (typeof clientes !== "undefined") { const c = clientes.find((x) => x.id === cli.id); if (c) c.ie = ie; }
+  if (typeof nuvemOk === "function" && nuvemOk()) db.ref("clientes/" + cli.id).update({ ie });
+  else { filaPendentes.push({ col: "clientes", op: "update", id: cli.id, data: { ie } }); LS.set("clientes", clientes); LS.set("fila", filaPendentes); }
+}
+function usarIeSefaz(cliId, ie) {
+  const cli = (typeof clientes !== "undefined" ? clientes : []).find((x) => x.id === cliId); if (!cli) return;
+  salvarIeCliente(cli, ie); toast("IE " + ie + " salva no cadastro do cliente ✓");
+  if (nfeAbertoId) desenharNFe(nfeAbertoId);
+}
+// confere a IE antes de enviar: corrige cadastro (232) e evita nota denegada (302)
+async function checarIeAntes(o, m) {
+  const nota = m.nota || {}; const cnpj = soDig(nota.cnpj_destinatario);
+  if (cnpj.length !== 14) return true;
+  let r; try { r = await cadastroSefaz(cnpj, nota.uf_destinatario); } catch (e) { return true; }
+  if (!r || !r.disponivel || !r.lista || !r.lista.length) return true;
+  const ativas = r.ativas || [], ieCad = soDig(nota.inscricao_estadual_destinatario);
+  if (!ativas.length) {
+    return confirm("A SEFAZ-" + r.uf + " informa que a inscrição estadual deste cliente NÃO está habilitada (suspensa, baixada ou inapta).\n\nSe emitir, a nota tende a ser DENEGADA e o número fica perdido.\n\nEmitir mesmo assim?");
+  }
+  if (!ativas.some((x) => soDig(x.ie) === ieCad)) {
+    const nova = soDig(ativas[0].ie);
+    if (!confirm("A SEFAZ-" + r.uf + " informa que este cliente tem a inscrição estadual " + nova + " habilitada" + (ieCad ? " (no cadastro está " + ieCad + ")" : " (no cadastro está " + (nota.indicador_inscricao_estadual_destinatario === 2 ? "isento" : "sem IE") + ")") + ".\n\nSalvar essa IE no cadastro do cliente e emitir com ela?")) return false;
+    if (m.cli && m.cli.id) salvarIeCliente(m.cli, nova);
+  }
+  return true;
+}
+
 async function emitirNFe(id) {
   if (nfeOcupado) return;
   const o = pedidos.find((x) => x.id === id); if (!o) return;
   const amb = nfeAmb();
-  const m = montarNota(o);
+  let m = montarNota(o);
+  if (m.erros.length) { desenharNFe(id); return; }
+  { const b0 = document.getElementById("btnEmitirNFe"); if (b0) { b0.disabled = true; b0.textContent = "Conferindo a IE do cliente na SEFAZ…"; } }
+  const seguir = await checarIeAntes(o, m);
+  if (!seguir) { desenharNFe(id); return; }
+  m = montarNota(o);
   if (m.erros.length) { desenharNFe(id); return; }
   if (m.avisos.length && !confirm("Atenção:\n\n• " + m.avisos.join("\n• ") + "\n\nEmitir mesmo assim?")) return;
   if (amb === "producao" && !confirm("Emitir NF-e com VALOR FISCAL para " + (m.cli.nome || "") + " no valor de " + brl(m.total) + "?")) return;

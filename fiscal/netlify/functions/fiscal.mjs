@@ -26,6 +26,7 @@ function cabecalhos(origem, env, extra) {
     h["access-control-allow-headers"] = "content-type, x-chave-fiscal";
     h["access-control-allow-methods"] = "GET, POST, OPTIONS";
     h["access-control-max-age"] = "600";
+    h["access-control-expose-headers"] = "x-quantidade";
   }
   return h;
 }
@@ -67,6 +68,7 @@ export default async (req) => {
     else if (rota === "cancelar" && req.method === "POST") r = { ok: true, ...(await svc.cancelar({ ref: q("ref"), justificativa: corpo.justificativa })) };
     else if (rota === "cce" && req.method === "POST") r = { ok: true, ...(await svc.cce({ ref: q("ref"), correcao: corpo.correcao })) };
     else if (rota === "inutilizar" && req.method === "POST") r = await svc.inutilizar(corpo);
+    else if (rota === "cadastro" && req.method === "GET") r = { ok: true, ...(await svc.cadastro({ uf: q("uf"), doc: q("doc") })) };
     else if (rota === "arquivo" && req.method === "GET") {
       const a = await svc.arquivo({ ref: q("ref"), tipo: q("tipo") || "xml" });
       return new Response(a.xml, { status: 200, headers: cabecalhos(origem, env, { "content-type": "application/xml; charset=utf-8", "content-disposition": 'attachment; filename="' + a.nome + '"' }) });
