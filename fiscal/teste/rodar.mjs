@@ -72,9 +72,9 @@ srv.listen(0, async () => {
 
     // emitente
     erro = "";
-    try { await svc.salvarEmitente({ cnpj: "99999999000191", razao: "X", ie: "1", logradouro: "R", bairro: "B", cMun: "2507507", xMun: "Joao Pessoa", uf: "PB", cep: "58000000" }); } catch (e) { erro = e.message; }
+    try { await svc.salvarEmitente({ cnpj: "99999999000191", razao: "X", ie: "1", logradouro: "R", bairro: "B", cMun: "2507507", xMun: "Joao Pessoa", uf: "PB", cep: "58000000", fone: "83999990000", email: "a@b.com" }); } catch (e) { erro = e.message; }
     ok(/diferente do certificado/.test(erro), "recusa emitente com CNPJ diferente do certificado");
-    await svc.salvarEmitente({ cnpj: "12345678000195", razao: "EIKO VIDA TESTE LTDA", fantasia: "EIKO VIDA", ie: "16.123.456-7", crt: "1", logradouro: "Rua das Flores", numero: "100", bairro: "Centro", cMun: "2507507", xMun: "João Pessoa", uf: "PB", cep: "58010-000", fone: "83999990000" });
+    await svc.salvarEmitente({ cnpj: "12345678000195", razao: "EIKO VIDA TESTE LTDA", fantasia: "EIKO VIDA", ie: "16.123.456-7", crt: "1", logradouro: "Rua das Flores", numero: "100", bairro: "Centro", cMun: "2507507", xMun: "João Pessoa", uf: "PB", cep: "58010-000", fone: "83999990000", email: "fiscal@eikovida.com" });
 
     // numeracao: proximo 1050, e o 1050 ja foi usado no Bling
     await svc.salvarNumeracao({ ambiente: "homologacao", serie: 1, proximo: 1050 });

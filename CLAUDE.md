@@ -126,6 +126,9 @@ Tarefa:
   - Produtos com NCM de cosmético/higiene (3303, 3304, 3305, 3307, 3401, 3402) costumam ser PIS/COFINS **monofásico**: a tela avisa para marcar CST 04 (no Simples isso também precisa ser segregado no PGDAS — falar com o contador).
   - Na tela fiscal, botão "Gerar" cria a senha da área fiscal e copia para colar no Netlify; endereço sugerido do servidor: `https://eikovida-fiscal.netlify.app`.
   - Manutenção: mudanças de leiaute da SEFAZ (Notas Técnicas) exigem atualizar `fiscal/lib/nfe.mjs`. Testes: `cd fiscal && npm i && node teste/rodar.mjs <pasta com ca.pem, srv.pem, srv.key, teste.pfx>` (sobe SEFAZ falsa com TLS mútuo). XML validado contra os XSD oficiais e assinatura conferida com biblioteca independente em 15/12/2026.
+  - **Responsável técnico** (grupo `infRespTec`, exigido pela SEFAZ-PE — rejeição 972): sai do cadastro da empresa emitente (CNPJ, razão, e-mail, telefone) ou dos campos opcionais "Responsável técnico" da mesma tela. Sem e-mail e telefone a nota não sai.
+  - Homologação da Eiko Vida: a série 1 já tem números usados em 2024 (testes antigos); os testes passaram a usar a **série 77** (16/12/2026). Produção continua série 1, próximo 525.
+  - Código de barras (EAN) com dígito errado bloqueia a emissão com o nome do produto (SEFAZ rejeita com 611).
   - Pedido guarda só o resumo da nota em `nfe` (produção) ou `nfeH` (teste); referência `p-`/`h-` + `ped<id>-<tentativa>` (tentativa só sobe depois de cancelada/denegada).
 - **Pendência de segurança conhecida:** o login é conferido no navegador e o banco aceita o login anônimo do app; quem souber programar consegue ler os dados. A correção definitiva é login do Firebase com e-mail/senha + regras do banco por usuário (precisa do console do Firebase).
 
