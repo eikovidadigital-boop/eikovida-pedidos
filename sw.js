@@ -1,5 +1,5 @@
 // EikoVida Pedidos - service worker
-const CACHE = "eiko-pedidos-v23";          // arquivos do app (troca a cada atualizacao)
+const CACHE = "eiko-pedidos-v24";          // arquivos do app (troca a cada atualizacao)
 const FOTOS = "eiko-fotos-v1";            // fotos dos produtos (permanece entre atualizacoes)
 const SHELL = [
   "./", "./instalar.html", "./manifest.json", "./nfe.js", "./danfe.js",
@@ -8,7 +8,7 @@ const SHELL = [
   "./lib/firebase-app-compat.js", "./lib/firebase-database-compat.js", "./lib/firebase-auth-compat.js",
   "./lib/jspdf.umd.min.js", "./lib/xlsx.full.min.js", "./lib/qrcode.min.js",
 ];
-const ESPERA_REDE = 5000;                  // com sinal fraco, usa a copia guardada depois de 5 s
+const ESPERA_REDE = 3000;                  // com sinal fraco, usa a copia guardada depois de 3 s
 
 const ehImagem = (url) =>
   /\/(img|logos)\//.test(url.pathname) || /\.(png|jpe?g|webp|gif|svg)$/i.test(url.pathname);
