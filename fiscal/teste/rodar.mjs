@@ -16,6 +16,7 @@ const ler = (f) => fs.readFileSync(path.join(dirCert, f));
 const recebidos = [];
 let numeroBling = null; // simula numero ja usado por outro sistema
 let numeroInutilizado = null; // simula numero inutilizado por outro sistema
+let numeroDenegado = null; // simula uso denegado (IE do cliente irregular)
 
 const autorizadas = new Map();
 const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: ler("ca.pem"), requestCert: true, rejectUnauthorized: true }, (req, res) => {
@@ -31,10 +32,10 @@ const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: 
       const chave = /Id="NFe(\d{44})"/.exec(b)[1];
       const nNF = Number(tag(b, "nNF"));
       fs.writeFileSync(path.join(saida, "enviada-" + nNF + ".xml"), b.replace(/^[\s\S]*?<enviNFe/, "<enviNFe").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
-      const cStat = nNF === numeroBling ? "539" : nNF === numeroInutilizado ? "206" : "100";
-      const xM = cStat === "100" ? "Autorizado o uso da NF-e" : cStat === "206" ? "Rejeicao: NF-e ja esta inutilizada na Base de dados da SEFAZ" : "Rejeicao: Duplicidade de NF-e com diferenca na Chave de Acesso";
-      if (cStat === "100") autorizadas.set(chave, "135" + String(Date.now()).slice(-12));
-      r = '<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>T</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>25</cUF><dhRecbto>2026-12-15T20:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>T</verAplic><chNFe>' + chave + "</chNFe><dhRecbto>2026-12-15T20:00:01-03:00</dhRecbto>" + (cStat === "100" ? "<nProt>" + autorizadas.get(chave) + "</nProt><digVal>AAAAAAAAAAAAAAAAAAAAAAAAAAA=</digVal>" : "") + "<cStat>" + cStat + "</cStat><xMotivo>" + xM + "</xMotivo></infProt></protNFe></retEnviNFe>";
+      const cStat = nNF === numeroBling ? "539" : nNF === numeroInutilizado ? "206" : nNF === numeroDenegado ? "302" : "100";
+      const xM = cStat === "100" ? "Autorizado o uso da NF-e" : cStat === "302" ? "Uso Denegado: Irregularidade fiscal do destinatario" : cStat === "206" ? "Rejeicao: NF-e ja esta inutilizada na Base de dados da SEFAZ" : "Rejeicao: Duplicidade de NF-e com diferenca na Chave de Acesso";
+      if (cStat === "100" || cStat === "302") autorizadas.set(chave, "135" + String(Date.now()).slice(-12));
+      r = '<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>T</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>25</cUF><dhRecbto>2026-12-15T20:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>T</verAplic><chNFe>' + chave + "</chNFe><dhRecbto>2026-12-15T20:00:01-03:00</dhRecbto>" + (cStat === "100" || cStat === "302" ? "<nProt>" + autorizadas.get(chave) + "</nProt><digVal>AAAAAAAAAAAAAAAAAAAAAAAAAAA=</digVal>" : "") + "<cStat>" + cStat + "</cStat><xMotivo>" + xM + "</xMotivo></infProt></protNFe></retEnviNFe>";
     } else if (servico === "cons") {
       const chave = tag(b, "chNFe");
       r = autorizadas.has(chave)
@@ -121,6 +122,25 @@ srv.listen(0, async () => {
     const r3 = await svc.emitir({ ref: "ped-Ninu-1", nota });
     ok(r3.status === "autorizado" && r3.numero === 1054 && r3.pulados.length === 1 && r3.pulados[0].numero === 1053, "pulou o numero 1053 inutilizado em outro sistema e saiu com 1054");
 
+    // uso denegado: guarda o XML com o protocolo da denegacao (guarda de 5 anos)
+    numeroDenegado = 1055;
+    const r4 = await svc.emitir({ ref: "ped-Nden-1", nota });
+    ok(r4.status === "denegado" && r4.numero === 1055 && r4.nProt, "nota denegada registrada com protocolo");
+    const procDen = (await svc.arquivo({ ref: r4.ref, tipo: "xml" })).xml;
+    ok(/<nfeProc[^>]*><NFe[\s\S]*<\/NFe><protNFe[\s\S]*<cStat>302<\/cStat>/.test(procDen), "XML da nota denegada (nfeProc com cStat 302) guardado");
+
+    // venda a consumidor final com valor aproximado dos tributos (Lei 12.741)
+    const notaTrib = JSON.parse(JSON.stringify(nota));
+    notaTrib.items.forEach((it) => { it.valor_total_tributos = Math.round(it.valor_bruto * 0.3 * 100) / 100; });
+    const vTribEsperado = notaTrib.items.reduce((t, it) => t + it.valor_total_tributos, 0).toFixed(2);
+    const r5 = await svc.emitir({ ref: "ped-Ntrib-1", nota: notaTrib });
+    ok(r5.status === "autorizado" && r5.numero === 1056, "nota com tributos aproximados autorizada");
+    const xTrib = fs.readFileSync(path.join(saida, "enviada-1056.xml"), "utf8");
+    ok(/<imposto><vTotTrib>[\d.]+<\/vTotTrib><ICMS>/.test(xTrib), "vTotTrib do item vem primeiro dentro de imposto");
+    ok(new RegExp("<vNF>[\\d.]+</vNF><vTotTrib>" + vTribEsperado + "</vTotTrib></ICMSTot>").test(xTrib), "vTotTrib total depois do vNF: " + vTribEsperado);
+    const xSem = fs.readFileSync(path.join(saida, "enviada-1054.xml"), "utf8");
+    ok(!/vTotTrib/.test(xSem), "sem o % informado, a nota sai sem vTotTrib");
+
     // inutilizacao
     erro = "";
     try { await svc.inutilizar({ serie: 1, ini: 1051, fim: 1051, justificativa: "Numero pulado por falha no sistema" }); } catch (e) { erro = e.message; }
@@ -136,7 +156,21 @@ srv.listen(0, async () => {
     ok(urlCadastro("AM") === "" && /svrs/.test(urlCadastro("PB")) && /sefaz\.pe/.test(urlCadastro("PE")), "consulta cadastro: PE direto, PB pela SVRS, UF sem servico avisa");
     const z = await svc.zipMes({ mes: r1.dhEmi.slice(0, 7), ambiente: "homologacao" });
     fs.writeFileSync(path.join(saida, "mes.zip"), z.zip);
-    ok(z.quantidade === 3, "ZIP do mes para o contador com " + z.quantidade + " notas");
+    ok(z.quantidade === 5, "ZIP do mes para o contador com " + z.quantidade + " notas (inclui a denegada)");
+    const nomesZip = (await import("fflate")).unzipSync(new Uint8Array(z.zip));
+    ok(Object.keys(nomesZip).includes(r4.chave + "-nfe.xml"), "ZIP traz o XML da nota denegada");
+
+    // copia de seguranca: mes encerrado sem ZIP baixado aparece como pendente
+    const mesNotas = r1.dhEmi.slice(0, 7);
+    const [ano, m] = mesNotas.split("-").map(Number);
+    const mesSeguinte = new Date(Date.UTC(m === 12 ? ano + 1 : ano, m === 12 ? 0 : m, 10, 15));
+    await arm.del("backup/zips");
+    const svcDepois = criarServico({ arm, env, sefazBase: "https://localhost:" + porta, caExtra: [], agora: () => mesSeguinte });
+    const stDepois = await svcDepois.status({});
+    ok(stDepois.backup.pendentes.includes(mesNotas), "mes encerrado sem ZIP baixado aparece como pendente: " + JSON.stringify(stDepois.backup));
+    await svcDepois.zipMes({ mes: mesNotas, ambiente: "homologacao" });
+    const stDepois2 = await svcDepois.status({});
+    ok(!stDepois2.backup.pendentes.includes(mesNotas) && stDepois2.backup.ultimo === mesNotas, "depois de baixar o ZIP o aviso some");
   } catch (e) {
     console.error("ERRO", e);
     process.exitCode = 1;
