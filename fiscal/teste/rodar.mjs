@@ -64,7 +64,7 @@ srv.listen(0, async () => {
     // certificado
     let erro = "";
     try { await svc.salvarCertificado({ pfxBase64: ler("teste.pfx").toString("base64"), senha: "errada" }); } catch (e) { erro = e.message; }
-    ok(/senha errada/.test(erro), "recusa senha errada do certificado");
+    ok(/senha do certificado não confere/.test(erro), "recusa senha errada do certificado com mensagem clara");
     const c = await svc.salvarCertificado({ pfxBase64: ler(process.env.PFX || "teste.pfx").toString("base64"), senha: "senha123" });
     ok(c.cnpj === "12345678000195", "le o CNPJ do certificado: " + c.cnpj);
     const cofre = await arm.getJSON("cofre/certificado");

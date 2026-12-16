@@ -805,10 +805,16 @@ async function enviarCertificado() {
   if (!f) { toast("Escolha o arquivo .pfx do certificado"); return; }
   if (f.size > 50000) { toast("Arquivo grande demais para ser um certificado A1"); return; }
   const senha = String((document.getElementById("nfeSenhaCert") || {}).value || "");
+  if (!senha) { toast("Digite a senha do certificado"); return; }
+  // o nome do arquivo costuma trazer o CNPJ: avisa se nao for o da empresa cadastrada no app
+  const cnpjArq = (String(f.name).match(/\d{14}/) || [""])[0];
+  const cnpjEmp = soDig((typeof empresa !== "undefined" && empresa.cnpj) || (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.cnpj) || "");
+  if (cnpjArq && cnpjEmp.length === 14 && cnpjArq.slice(0, 8) !== cnpjEmp.slice(0, 8) &&
+    !confirm("Atenção: o nome do arquivo indica o CNPJ " + cnpjArq + ", diferente do CNPJ da empresa (" + cnpjEmp + ").\n\nA NF-e só sai com o certificado do MESMO CNPJ da empresa emitente. Enviar mesmo assim?")) return;
   try {
     toast("Enviando certificado…");
     const d = await nfeApi("certificado", { metodo: "POST", corpo: { pfxBase64: await lerArquivoBase64(f), senha } });
-    toast("Certificado guardado ✓ (CNPJ " + d.certificado.cnpj + ")");
+    toast("Certificado guardado ✓ " + (d.certificado.nome || "") + " · CNPJ " + d.certificado.cnpj);
     await nfeAtualizarStatus(); render();
   } catch (e) { toast(e.message); }
 }
