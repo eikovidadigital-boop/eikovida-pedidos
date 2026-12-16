@@ -1,5 +1,5 @@
 // EikoVida Pedidos - service worker
-const CACHE = "eiko-pedidos-v15";          // arquivos do app (troca a cada atualizacao)
+const CACHE = "eiko-pedidos-v16";          // arquivos do app (troca a cada atualizacao)
 const FOTOS = "eiko-fotos-v1";            // fotos dos produtos (permanece entre atualizacoes)
 const SHELL = [
   "./", "./instalar.html", "./manifest.json", "./nfe.js", "./danfe.js",

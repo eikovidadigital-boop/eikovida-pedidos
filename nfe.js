@@ -22,10 +22,25 @@ const FISCAL_PADRAO = {
   modalidadeFrete: "9", presenca: "9",
   infCompl: "DOCUMENTO EMITIDO POR ME OU EPP OPTANTE PELO SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI.",
   conferido: false,
+  // regime normal (Lucro Presumido / Lucro Real)
+  tribFederal: "presumido", icmsCst: "00", aliqInterna: "", fcp: "0", reducaoBase: "0",
+  pisCstN: "01", pPIS: "0.65", pCOFINS: "3.00", excluirIcms: true,
+  ibsCst: "000", cClassTrib: "000001", pIBSUF: "0.10", pIBSMun: "0.00", pCBS: "0.90",
 };
+const TRIB_FEDERAL = { presumido: { nome: "Lucro Presumido (cumulativo)", pPIS: "0.65", pCOFINS: "3.00" }, real: { nome: "Lucro Real (não cumulativo)", pPIS: "1.65", pCOFINS: "7.60" } };
+const SIT_NORMAL = { "00": "00 - Tributada integralmente", "20": "20 - Com redução de base", "40": "40 - Isenta", "41": "41 - Não tributada", "50": "50 - Suspensão", "60": "60 - ICMS já cobrado por ST" };
+const PIS_PROD = { "04": "04 - Monofásico (revenda, alíquota zero)", "06": "06 - Alíquota zero", "07": "07 - Isenta" };
+const NCM_MONOFASICO = /^(3303|3304|3305|3307|3401|3402)/;
+// aliquota interestadual de ICMS: importado 4%; Sul/Sudeste (menos ES) para N/NE/CO/ES 7%; demais 12%
+function aliqInterestadual(ufO, ufD, origem) {
+  if (["1", "2", "3", "8"].includes(String(origem))) return 4;
+  const sulSudeste = ["SP", "RJ", "MG", "PR", "SC", "RS"];
+  if (sulSudeste.includes(ufO) && !sulSudeste.includes(ufD)) return 7;
+  return 12;
+}
 // situacoes de ICMS do Simples Nacional que o emissor monta sem calculo de imposto
 const SIT_SIMPLES = { "102": "102 - Simples sem crédito", "103": "103 - Simples isento (faixa)", "300": "300 - Imune", "400": "400 - Não tributada", "500": "500 - ICMS já cobrado por ST" };
-const SIT_ST = ["500"];
+const SIT_ST = ["500", "60"];
 const UFS = "AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO".split(" ");
 
 function cfgFiscal() { return Object.assign({}, FISCAL_PADRAO, fiscalCfg || {}); }
@@ -35,6 +50,9 @@ function nfeAmb() { return (nfeStatus && nfeStatus.ambiente) || LS.get("nfe_amb"
 function nfeCampo(amb) { return (amb || nfeAmb()) === "producao" ? "nfe" : "nfeH"; }
 function nfeDoPedido(o, amb) { return (o && o[nfeCampo(amb)]) || null; }
 function ufEmitente() { return (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.uf) || LS.get("nfe_uf", "") || ""; }
+function regimeNormal() { return String((nfeStatus && nfeStatus.emitente && nfeStatus.emitente.crt) || LS.get("nfe_crt", "1")) === "3"; }
+function sitsRegime() { return regimeNormal() ? SIT_NORMAL : SIT_SIMPLES; }
+const SERVIDOR_SUGERIDO = "https://eikovida-fiscal.netlify.app";
 
 quandoAcesso(() => {
   try {
@@ -74,6 +92,7 @@ async function nfeAtualizarStatus(sefaz) {
   const d = await nfeApi("status" + (sefaz ? "?sefaz=1" : ""));
   nfeStatus = d; LS.set("nfe_amb", d.ambiente);
   if (d.emitente && d.emitente.uf) LS.set("nfe_uf", d.emitente.uf);
+  if (d.emitente && d.emitente.crt) LS.set("nfe_crt", d.emitente.crt);
   return d;
 }
 
@@ -169,7 +188,10 @@ function montarNota(o) {
   if (!dentro && consumidorFinal) avisos.push("Venda para outro estado a consumidor final: pode gerar DIFAL a recolher. Confirme com o contador.");
 
   // itens
-  const sitPadrao = String(cfg.icmsSit || "102");
+  const normal = regimeNormal();
+  const SITS = normal ? SIT_NORMAL : SIT_SIMPLES;
+  const sitPadrao = String(normal ? cfg.icmsCst || "00" : cfg.icmsSit || "102");
+  if (normal && !dentro && consumidorFinal) erros.push("Regime normal: venda a consumidor final não contribuinte de outro estado exige DIFAL — ainda não suportado. Fale com o contador.");
   const lista = itensDe(o).filter((i) => Number(i.qtd) > 0);
   if (!lista.length) erros.push("Pedido sem itens");
   const items = [];
@@ -179,8 +201,8 @@ function montarNota(o) {
     const ncm = soDig(p.ncm);
     if (!p.id) erros.push("Item sem cadastro de produto: " + nome);
     else if (ncm.length !== 8) erros.push("Produto sem NCM (8 dígitos): " + nome);
-    const sit = String(p.icmsSit || sitPadrao);
-    if (!SIT_SIMPLES[sit]) erros.push("Situação de ICMS \"" + sit + "\" não suportada: " + nome);
+    const sit = String((p.icmsSit && SITS[p.icmsSit] ? p.icmsSit : "") || sitPadrao);
+    if (!SITS[sit]) erros.push("Situação de ICMS \"" + sit + "\" não serve para o regime da empresa: " + nome);
     const st = SIT_ST.includes(sit);
     const cfop = st ? (dentro ? cfg.cfopStDentro : cfg.cfopStFora)
       : dentro ? cfg.cfopDentro : (consumidorFinal ? cfg.cfopForaNaoContrib : cfg.cfopFora);
@@ -198,9 +220,25 @@ function montarNota(o) {
       valor_bruto: cent(qtd * preco),
       icms_origem: String(p.icmsOrigem || cfg.origem || "0"),
       icms_situacao_tributaria: sit,
-      pis_situacao_tributaria: cfg.pisCst,
-      cofins_situacao_tributaria: cfg.cofinsCst,
+      pis_situacao_tributaria: p.pisCst || (normal ? cfg.pisCstN : cfg.pisCst),
+      cofins_situacao_tributaria: p.pisCst || (normal ? cfg.pisCstN : cfg.cofinsCst),
     };
+    if (normal) {
+      const orig = it.icms_origem;
+      if (["00", "20"].includes(sit)) {
+        const aliq = dentro ? Number(String(p.icmsAliq || cfg.aliqInterna || "").replace(",", ".")) : aliqInterestadual(ufEmit, uf, orig);
+        if (!(aliq > 0)) erros.push("Informe a alíquota interna de ICMS em Menu › Nota Fiscal › Regras fiscais");
+        it.icms_aliquota = aliq;
+        if (dentro && Number(cfg.fcp) > 0) it.fcp_percentual = Number(cfg.fcp);
+        if (sit === "20") it.icms_reducao_base = Number(String(p.reducaoBase || cfg.reducaoBase || 0).replace(",", "."));
+      }
+      if (["01", "02"].includes(it.pis_situacao_tributaria)) {
+        it.pis_aliquota = Number(String(cfg.pPIS).replace(",", "."));
+        it.cofins_aliquota = Number(String(cfg.pCOFINS).replace(",", "."));
+      }
+      it.excluir_icms_pis_cofins = cfg.excluirIcms !== false;
+      it.ibscbs = { cst: cfg.ibsCst, cClassTrib: cfg.cClassTrib, pIBSUF: Number(cfg.pIBSUF), pIBSMun: Number(cfg.pIBSMun), pCBS: Number(cfg.pCBS) };
+    }
     const gt = gtinOk(p.codbarras);
     if (gt) it.codigo_barras_comercial = gt;
     if (soDig(p.cest).length === 7) it.cest = soDig(p.cest);
@@ -265,7 +303,7 @@ function montarNota(o) {
     });
     nota.numero_fatura = String(o.numero || "1");
   }
-  const inf = [String(cfg.infCompl || "").trim(), o.numero ? "Pedido nº " + o.numero + "." : "", o.ordemCompra ? "Ordem de compra: " + o.ordemCompra + "." : ""].filter(Boolean).join(" ");
+  const inf = [normal && /SIMPLES NACIONAL/i.test(cfg.infCompl || "") ? "" : String(cfg.infCompl || "").trim(), o.numero ? "Pedido nº " + o.numero + "." : "", o.ordemCompra ? "Ordem de compra: " + o.ordemCompra + "." : ""].filter(Boolean).join(" ");
   if (inf) nota.informacoes_adicionais_contribuinte = inf.slice(0, 2000);
 
   return { nota, erros: [...new Set(erros)], avisos: [...new Set(avisos)], cli, total };
@@ -586,9 +624,11 @@ function viewFiscal() {
     <div style="font-weight:700;font-size:14px;margin-bottom:6px">🔐 Servidor fiscal</div>
     <div style="font-size:12px;color:#555;margin-bottom:8px">Emissor próprio da Eiko Vida (sem mensalidade). A senha fica só neste aparelho.</div>
     <label class="lb">Endereço do servidor</label>
-    <input class="inp" id="nfeServidor" autocomplete="off" inputmode="url" value="${esc(servidorFiscal())}" placeholder="https://eikovida-fiscal.netlify.app"/>
+    <input class="inp" id="nfeServidor" autocomplete="off" inputmode="url" value="${esc(servidorFiscal() || SERVIDOR_SUGERIDO)}" placeholder="${SERVIDOR_SUGERIDO}"/>
     <label class="lb" style="margin-top:8px;display:block">Senha da área fiscal</label>
-    <input class="inp" id="nfeChave" type="password" autocomplete="off" value="${esc(chaveFiscal())}" placeholder="a mesma cadastrada no Netlify (NFE_CHAVE)"/>
+    <div class="row"><input class="inp" id="nfeChave" type="password" autocomplete="off" value="${esc(chaveFiscal())}" placeholder="a mesma cadastrada no Netlify (NFE_CHAVE)" style="margin-top:0"/>
+    <button class="btn btn-o" onclick="gerarSenhaFiscal()">🎲 Gerar</button></div>
+    <div style="font-size:11px;color:#777;margin-top:4px">"Gerar" cria uma senha forte e copia: cole no Netlify na variável NFE_CHAVE.</div>
     <div class="row" style="margin-top:8px"><button class="btn btn-v btn-sm" style="flex:1" onclick="salvarConexaoFiscal()">Salvar e conectar</button>
     ${conectado ? `<button class="btn btn-g btn-sm" style="flex:1" onclick="testarSefaz()">Testar SEFAZ</button>` : ""}</div>
     <div id="nfeConexao" style="margin-top:10px;font-size:13px">${conectado ? faixaAmbiente(st.ambiente) + (st.sefaz ? (st.sefaz.erro ? `<b style="color:#d33">SEFAZ: ${esc(st.sefaz.erro)}</b>` : `SEFAZ: <b>${esc(st.sefaz.cStat)} — ${esc(st.sefaz.xMotivo)}</b>`) : "") : ""}</div>
@@ -616,7 +656,7 @@ function viewFiscal() {
     <label class="lb" style="margin-top:8px;display:block">Razão social</label><input class="inp" id="emRazaoF" value="${esc(e.razao || "")}"/>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">Nome fantasia</label><input class="inp" id="emFantF" value="${esc(e.fantasia || "")}"/></div>
     <div><label class="lb">Inscrição estadual</label><input class="inp" id="emIeF" inputmode="numeric" value="${esc(e.ie || (typeof empresa !== "undefined" && empresa.ie) || "")}"/></div></div>
-    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Regime</label><select class="inp" id="emCrtF">${opt({ "1": "Simples Nacional", "2": "Simples - excesso de sublimite" }, e.crt || "1")}</select></div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Regime</label><select class="inp" id="emCrtF">${opt({ "1": "Simples Nacional", "2": "Simples - excesso de sublimite", "3": "Regime normal (Lucro Presumido ou Real)" }, e.crt || "1")}</select></div>
     <div><label class="lb">Telefone</label><input class="inp" id="emFoneF" inputmode="tel" value="${esc(e.fone || "")}"/></div></div>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">CEP</label><input class="inp" id="emCepF" inputmode="numeric" value="${esc(e.cep || "")}"/></div>
     <div><label class="lb">Número</label><input class="inp" id="emNumF" value="${esc(e.numero || "")}"/></div></div>
@@ -626,7 +666,7 @@ function viewFiscal() {
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">Cidade</label><input class="inp" id="emCidadeF" value="${esc(e.xMun || "")}"/></div>
     <div><label class="lb">UF</label><select class="inp" id="emUfF"><option value="">—</option>${UFS.map((u) => `<option ${e.uf === u ? "selected" : ""}>${u}</option>`).join("")}</select></div></div>
     <label class="lb" style="margin-top:8px;display:block">Código IBGE do município (preenche sozinho)</label><input class="inp" id="emIbgeF" inputmode="numeric" value="${esc(e.cMun || "")}"/>
-    <div style="font-size:11px;color:#b45309;margin-top:6px">Regime normal (lucro presumido/real) ainda não é suportado: exige os campos de IBS/CBS da reforma tributária.</div>
+    <div style="font-size:11px;color:#555;margin-top:6px">Regime normal: a nota sai com ICMS, PIS/COFINS e IBS/CBS calculados pelas regras fiscais abaixo (Lucro Presumido ou Real).</div>
     <button class="btn btn-v btn-sm" style="width:100%;margin-top:10px" onclick="salvarEmitenteFiscal()">Salvar empresa emitente</button>
   </div>`;
 
@@ -656,40 +696,68 @@ function viewFiscal() {
     ${inut.length ? `<div style="margin-top:8px;font-size:11px;color:#555">Inutilizadas: ${inut.map((i) => "série " + esc(i.serie) + " " + esc(i.ini) + (i.fim !== i.ini ? "–" + esc(i.fim) : "")).join("; ")}</div>` : ""}
   </div>`;
 
+  const normal = regimeNormal();
+  const blocoSimples = `
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">ICMS padrão (CSOSN)</label><select class="inp" id="fsSit">${opt(SIT_SIMPLES, c.icmsSit)}</select></div>
+    <div><label class="lb">CST PIS / COFINS</label><div class="row"><input class="inp" id="fsPis" inputmode="numeric" value="${esc(c.pisCst)}" style="margin-top:0"/><input class="inp" id="fsCof" inputmode="numeric" value="${esc(c.cofinsCst)}" style="margin-top:0"/></div></div></div>`;
+  const blocoNormal = `
+    <div style="margin-top:10px;padding:10px;border-radius:10px;background:#f4f7fb">
+    <div style="font-weight:700;font-size:13px">Regime normal</div>
+    <label class="lb" style="margin-top:6px;display:block">Tributação federal</label><select class="inp" id="fsTrib" onchange="trocarTribFederal(this.value)">${opt({ presumido: TRIB_FEDERAL.presumido.nome, real: TRIB_FEDERAL.real.nome }, c.tribFederal)}</select>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">ICMS padrão (CST)</label><select class="inp" id="fsCst">${opt(SIT_NORMAL, c.icmsCst)}</select></div>
+    <div><label class="lb">Alíquota interna ICMS %</label><input class="inp" id="fsAliq" inputmode="decimal" value="${esc(c.aliqInterna)}" placeholder="ex.: 20"/></div></div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">FCP / fundo de pobreza %</label><input class="inp" id="fsFcp" inputmode="decimal" value="${esc(c.fcp)}"/></div>
+    <div><label class="lb">Redução de base % (CST 20)</label><input class="inp" id="fsRed" inputmode="decimal" value="${esc(c.reducaoBase)}"/></div></div>
+    <div style="font-size:11px;color:#555;margin-top:4px">Outro estado: alíquota interestadual automática (12%, 7% ou 4% importado).</div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">CST PIS/COFINS</label><select class="inp" id="fsPisN">${opt({ "01": "01 - Tributável (alíquota básica)", "04": "04 - Monofásico (revenda)", "06": "06 - Alíquota zero" }, c.pisCstN)}</select></div>
+    <div><label class="lb">PIS % / COFINS %</label><div class="row"><input class="inp" id="fsPPis" inputmode="decimal" value="${esc(c.pPIS)}" style="margin-top:0"/><input class="inp" id="fsPCof" inputmode="decimal" value="${esc(c.pCOFINS)}" style="margin-top:0"/></div></div></div>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:8px;font-size:12px"><input type="checkbox" id="fsExcl" ${c.excluirIcms !== false ? "checked" : ""}/> Tirar o ICMS da base do PIS/COFINS (decisão do STF)</label>
+    <div style="font-weight:700;font-size:12px;margin-top:10px">IBS / CBS (reforma tributária)</div>
+    <div class="fgrid" style="margin-top:6px"><div><label class="lb">CST</label><input class="inp" id="fsIbsCst" inputmode="numeric" value="${esc(c.ibsCst)}"/></div>
+    <div><label class="lb">cClassTrib</label><input class="inp" id="fsClass" inputmode="numeric" value="${esc(c.cClassTrib)}"/></div></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-top:6px">
+      <div><label class="lb">IBS estado %</label><input class="inp" id="fsIbsUf" inputmode="decimal" value="${esc(c.pIBSUF)}" style="margin:0"/></div>
+      <div><label class="lb">IBS município %</label><input class="inp" id="fsIbsMun" inputmode="decimal" value="${esc(c.pIBSMun)}" style="margin:0"/></div>
+      <div><label class="lb">CBS %</label><input class="inp" id="fsCbs" inputmode="decimal" value="${esc(c.pCBS)}" style="margin:0"/></div></div>
+    <div style="font-size:11px;color:#555;margin-top:4px">2026 é ano de teste: CBS 0,9% e IBS 0,1% só informativos na nota. Atualizar com o contador quando as alíquotas mudarem.</div>
+    </div>`;
   const regras = `<div class="card">
-    <div style="font-weight:700;font-size:14px;margin-bottom:4px">📐 Regras fiscais padrão</div>
-    <div style="font-size:12px;color:#b45309;margin-bottom:8px">Valores sugeridos para atacado no Simples Nacional. <b>Confira cada campo com o contador</b> antes de ir para produção.</div>
+    <div style="font-weight:700;font-size:14px;margin-bottom:4px">📐 Regras fiscais padrão · ${normal ? "regime normal" : "Simples Nacional"}</div>
+    <div style="font-size:12px;color:#b45309;margin-bottom:8px">Valores sugeridos para atacado. O regime vem da empresa emitente (acima). <b>Confira cada campo com o contador</b> antes de ir para produção.</div>
     <label class="lb">Natureza da operação</label><input class="inp" id="fsNat" value="${esc(c.natureza)}"/>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">CFOP dentro do estado</label><input class="inp" id="fsC1" inputmode="numeric" value="${esc(c.cfopDentro)}"/></div>
     <div><label class="lb">CFOP outro estado</label><input class="inp" id="fsC2" inputmode="numeric" value="${esc(c.cfopFora)}"/></div></div>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">CFOP outro estado · não contribuinte</label><input class="inp" id="fsC3" inputmode="numeric" value="${esc(c.cfopForaNaoContrib)}"/></div>
-    <div><label class="lb">ICMS padrão (CSOSN)</label><select class="inp" id="fsSit">${opt(SIT_SIMPLES, c.icmsSit)}</select></div></div>
+    <div><label class="lb">Origem</label><select class="inp" id="fsOri">${opt({ "0": "0 - Nacional", "1": "1 - Importação direta", "2": "2 - Importado no mercado interno" }, c.origem)}</select></div></div>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">CFOP com ST · dentro</label><input class="inp" id="fsC4" inputmode="numeric" value="${esc(c.cfopStDentro)}"/></div>
     <div><label class="lb">CFOP com ST · outro estado</label><input class="inp" id="fsC5" inputmode="numeric" value="${esc(c.cfopStFora)}"/></div></div>
-    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Origem</label><select class="inp" id="fsOri">${opt({ "0": "0 - Nacional", "1": "1 - Importação direta", "2": "2 - Importado no mercado interno" }, c.origem)}</select></div>
-    <div><label class="lb">Frete</label><select class="inp" id="fsFre">${opt({ "9": "9 - Sem frete", "0": "0 - Por conta do emitente (CIF)", "1": "1 - Por conta do cliente (FOB)" }, c.modalidadeFrete)}</select></div></div>
-    <div class="fgrid" style="margin-top:8px"><div><label class="lb">CST PIS</label><input class="inp" id="fsPis" inputmode="numeric" value="${esc(c.pisCst)}"/></div>
-    <div><label class="lb">CST COFINS</label><input class="inp" id="fsCof" inputmode="numeric" value="${esc(c.cofinsCst)}"/></div></div>
-    <label class="lb" style="margin-top:8px;display:block">Presença do comprador</label><select class="inp" id="fsPre">${opt({ "9": "9 - Não presencial (vendedor externo / WhatsApp)", "1": "1 - Presencial", "2": "2 - Internet" }, c.presenca)}</select>
-    <label class="lb" style="margin-top:8px;display:block">Informações complementares (saem em toda nota)</label><textarea class="inp" id="fsInf" rows="3">${esc(c.infCompl)}</textarea>
+    ${normal ? blocoNormal : blocoSimples}
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Frete</label><select class="inp" id="fsFre">${opt({ "9": "9 - Sem frete", "0": "0 - Por conta do emitente (CIF)", "1": "1 - Por conta do cliente (FOB)" }, c.modalidadeFrete)}</select></div>
+    <div><label class="lb">Presença do comprador</label><select class="inp" id="fsPre">${opt({ "9": "9 - Não presencial", "1": "1 - Presencial", "2": "2 - Internet" }, c.presenca)}</select></div></div>
+    <label class="lb" style="margin-top:8px;display:block">Informações complementares (saem em toda nota)</label><textarea class="inp" id="fsInf" rows="3">${esc(normal && /SIMPLES NACIONAL/.test(c.infCompl) ? "" : c.infCompl)}</textarea>
     <label style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;font-weight:700"><input type="checkbox" id="fsOk" ${c.conferido ? "checked" : ""}/> Regras conferidas pelo contador</label>
     <button class="btn btn-v" style="width:100%;margin-top:10px" onclick="salvarRegrasFiscais()">Salvar regras fiscais</button>
   </div>`;
 
+  const sits = sitsRegime();
   const ativos = produtos.filter((p) => p.ativo !== false && (p.marca || "EIKO VIDA") === "EIKO VIDA").sort((a, b) => String(a.nome || "").localeCompare(String(b.nome || "")));
   const semNcm = ativos.filter((p) => soDig(p.ncm).length !== 8);
-  const mostra = filtroFiscalProd === "pendentes" ? semNcm : ativos;
+  const monoSemCst = ativos.filter((p) => NCM_MONOFASICO.test(soDig(p.ncm)) && !p.pisCst);
+  const mostra = filtroFiscalProd === "pendentes" ? semNcm : filtroFiscalProd === "mono" ? monoSemCst : ativos;
   const linhas = mostra.slice(0, 200).map((p) => `<div style="border-bottom:1px solid #eee;padding:8px 0">
       <div style="font-size:13px;font-weight:700">${esc(p.nome || "")} <span style="color:#999;font-weight:400">${esc(p.codigo || "")}</span></div>
-      <div style="display:grid;grid-template-columns:1.3fr 1fr 1.4fr;gap:6px;margin-top:4px">
+      <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:6px;margin-top:4px">
         <input class="inp" style="margin:0;padding:8px;${soDig(p.ncm).length === 8 ? "" : "border-color:#d33"}" placeholder="NCM" inputmode="numeric" value="${esc(p.ncm || "")}" onchange="salvarFiscalProd('${p.id}','ncm',this.value)"/>
         <input class="inp" style="margin:0;padding:8px" placeholder="CEST" inputmode="numeric" value="${esc(p.cest || "")}" onchange="salvarFiscalProd('${p.id}','cest',this.value)"/>
-        <select class="inp" style="margin:0;padding:8px" onchange="salvarFiscalProd('${p.id}','icmsSit',this.value)"><option value="">ICMS: padrão</option>${opt(SIT_SIMPLES, p.icmsSit || "")}</select>
+        <select class="inp" style="margin:0;padding:8px" onchange="salvarFiscalProd('${p.id}','icmsSit',this.value)"><option value="">ICMS: padrão</option>${opt(sits, p.icmsSit || "")}</select>
+        <select class="inp" style="margin:0;padding:8px;${NCM_MONOFASICO.test(soDig(p.ncm)) && !p.pisCst ? "border-color:#f59e0b" : ""}" onchange="salvarFiscalProd('${p.id}','pisCst',this.value)"><option value="">PIS/COFINS: padrão</option>${opt(PIS_PROD, p.pisCst || "")}</select>
       </div></div>`).join("");
   const prods = `<div class="card">
     <div style="font-weight:700;font-size:14px;margin-bottom:4px">📦 Dados fiscais dos produtos</div>
-    <div style="font-size:12px;color:#555;margin-bottom:8px">${semNcm.length ? `<b style="color:#d33">${semNcm.length}</b> produto(s) sem NCM — sem NCM a nota não sai.` : "Todos os produtos ativos têm NCM ✓"} O NCM e o CEST de cada produto vêm da nota de compra do fornecedor, do Bling ou do contador. Salva sozinho ao sair do campo.</div>
+    <div style="font-size:12px;color:#555;margin-bottom:8px">${semNcm.length ? `<b style="color:#d33">${semNcm.length}</b> produto(s) sem NCM — sem NCM a nota não sai.` : "Todos os produtos ativos têm NCM ✓"} O NCM e o CEST vêm da nota de compra do fornecedor, do Bling ou do contador. Salva sozinho ao sair do campo.</div>
+    ${monoSemCst.length ? `<div style="font-size:12px;color:#b45309;margin-bottom:8px"><b>${monoSemCst.length}</b> produto(s) com NCM de cosmético/higiene (3303, 3304, 3305, 3307…), que costumam ser <b>PIS/COFINS monofásico</b>: na revenda, alíquota zero. Confirme com o contador e marque "04 - Monofásico".</div>` : ""}
     <div class="chips"><button class="chip ${filtroFiscalProd === "pendentes" ? "on" : ""}" onclick="filtroFiscalProd='pendentes';render()">Sem NCM (${semNcm.length})</button>
+    <button class="chip ${filtroFiscalProd === "mono" ? "on" : ""}" onclick="filtroFiscalProd='mono';render()">Monofásico? (${monoSemCst.length})</button>
     <button class="chip ${filtroFiscalProd === "todos" ? "on" : ""}" onclick="filtroFiscalProd='todos';render()">Todos (${ativos.length})</button></div>
     ${linhas || '<div style="font-size:13px;color:var(--cinza);padding:8px 0">Nada pendente.</div>'}
   </div>`;
@@ -705,6 +773,14 @@ function viewFiscal() {
   return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${certificado}${emitente}${numeracao}${regras}${prods}${contador}`;
 }
 
+function gerarSenhaFiscal() {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const r = new Uint32Array(24); crypto.getRandomValues(r);
+  const s = Array.from(r, (n) => abc[n % abc.length]).join("");
+  const el = document.getElementById("nfeChave"); if (el) { el.type = "text"; el.value = s; }
+  const ok = () => toast("Senha gerada e copiada ✓ Cole no Netlify (NFE_CHAVE) e depois toque em Salvar e conectar");
+  try { navigator.clipboard.writeText(s).then(ok, () => toast("Senha gerada — copie o campo e cole no Netlify")); } catch (e) { toast("Senha gerada — copie o campo e cole no Netlify"); }
+}
 async function salvarConexaoFiscal() {
   const s = String(val("nfeServidor") || "").trim().replace(/\/+$/, "");
   const v = String(val("nfeChave") || "").trim();
@@ -796,17 +872,36 @@ async function baixarZipMes() {
     toast((qtd || "0") + " nota(s) no ZIP");
   } catch (e) { toast(e.message); }
 }
+function trocarTribFederal(v) {
+  const t = TRIB_FEDERAL[v]; if (!t) return;
+  const a = document.getElementById("fsPPis"), b = document.getElementById("fsPCof");
+  if (a) a.value = t.pPIS; if (b) b.value = t.pCOFINS;
+}
 function salvarRegrasFiscais() {
-  const o = {
+  const c = cfgFiscal();
+  const num = (id, padrao) => { const el = document.getElementById(id); return el ? String(el.value || "").replace(",", ".").trim() : padrao; };
+  const o = Object.assign({}, c, {
     natureza: val("fsNat") || FISCAL_PADRAO.natureza,
     cfopDentro: soDig(val("fsC1")), cfopFora: soDig(val("fsC2")), cfopForaNaoContrib: soDig(val("fsC3")),
     cfopStDentro: soDig(val("fsC4")), cfopStFora: soDig(val("fsC5")),
-    icmsSit: val("fsSit"), origem: val("fsOri"), modalidadeFrete: val("fsFre"),
-    pisCst: soDig(val("fsPis")).padStart(2, "0"), cofinsCst: soDig(val("fsCof")).padStart(2, "0"),
-    presenca: val("fsPre"), infCompl: val("fsInf"),
+    origem: val("fsOri"), modalidadeFrete: val("fsFre"), presenca: val("fsPre"), infCompl: val("fsInf"),
     conferido: !!(document.getElementById("fsOk") || {}).checked,
     servidor: (fiscalCfg || {}).servidor || servidorFiscal(),
-  };
+  });
+  if (document.getElementById("fsSit")) {
+    o.icmsSit = val("fsSit");
+    o.pisCst = soDig(val("fsPis")).padStart(2, "0"); o.cofinsCst = soDig(val("fsCof")).padStart(2, "0");
+  }
+  if (document.getElementById("fsCst")) {
+    Object.assign(o, {
+      tribFederal: val("fsTrib"), icmsCst: val("fsCst"), aliqInterna: num("fsAliq", c.aliqInterna), fcp: num("fsFcp", c.fcp) || "0",
+      reducaoBase: num("fsRed", c.reducaoBase) || "0", pisCstN: val("fsPisN"), pPIS: num("fsPPis", c.pPIS), pCOFINS: num("fsPCof", c.pCOFINS),
+      excluirIcms: !!(document.getElementById("fsExcl") || {}).checked,
+      ibsCst: soDig(val("fsIbsCst")).padStart(3, "0"), cClassTrib: soDig(val("fsClass")).padStart(6, "0"),
+      pIBSUF: num("fsIbsUf", c.pIBSUF), pIBSMun: num("fsIbsMun", c.pIBSMun), pCBS: num("fsCbs", c.pCBS),
+    });
+    if (["00", "20"].includes(o.icmsCst) && !(Number(o.aliqInterna) > 0)) { toast("Informe a alíquota interna de ICMS"); return; }
+  }
   const ruins = ["cfopDentro", "cfopFora", "cfopForaNaoContrib", "cfopStDentro", "cfopStFora"].filter((k) => !/^\d{4}$/.test(o[k]));
   if (ruins.length) { toast("CFOP precisa ter 4 dígitos"); return; }
   if (!nuvemOk()) { toast("Precisa de internet para salvar"); return; }

@@ -40,17 +40,64 @@ function endereco(tagNome, e, fone) {
     t("CEP", so(e.cep)) + t("cPais", "1058") + t("xPais", "Brasil") + t("fone", fone));
 }
 
-function icms(sit, orig) {
-  if (["102", "103", "300", "400"].includes(sit)) return g("ICMSSN102", t("orig", orig) + t("CSOSN", sit));
-  if (sit === "500") return g("ICMSSN500", t("orig", orig) + t("CSOSN", "500"));
-  throw falha("Situação de ICMS " + sit + " não suportada (use 102, 103, 300, 400 ou 500)");
+const r2 = (v) => Math.round((Number(v) || 0) * 100 + 1e-9) / 100;
+const pct = (v) => Number(v) || 0;
+
+// ICMS: Simples Nacional (CSOSN) ou regime normal (CST, com calculo)
+function icms(sit, orig, crt, base, it) {
+  if (crt !== "3") {
+    if (["102", "103", "300", "400"].includes(sit)) return { xml: g("ICMSSN102", t("orig", orig) + t("CSOSN", sit)), vBC: 0, vICMS: 0, vFCP: 0 };
+    if (sit === "500") return { xml: g("ICMSSN500", t("orig", orig) + t("CSOSN", "500")), vBC: 0, vICMS: 0, vFCP: 0 };
+    throw falha("Situação de ICMS " + sit + " não suportada no Simples (use 102, 103, 300, 400 ou 500)");
+  }
+  if (sit === "00" || sit === "20") {
+    const p = pct(it.icms_aliquota);
+    if (!(p > 0)) throw falha("Alíquota de ICMS não informada: " + (it.descricao || ""));
+    const pRed = sit === "20" ? pct(it.icms_reducao_base) : 0;
+    if (sit === "20" && !(pRed > 0 && pRed < 100)) throw falha("CST 20 exige percentual de redução da base: " + (it.descricao || ""));
+    const vBC = r2(base * (1 - pRed / 100)), vICMS = r2(vBC * p / 100);
+    const pF = pct(it.fcp_percentual), vFCP = pF > 0 ? r2(vBC * pF / 100) : 0;
+    const fcp = pF > 0 ? (sit === "20" ? t("vBCFCP", dec(vBC, 2)) : "") + t("pFCP", dec(pF, 4)) + t("vFCP", dec(vFCP, 2)) : "";
+    const xml = sit === "00"
+      ? g("ICMS00", t("orig", orig) + t("CST", "00") + t("modBC", "3") + t("vBC", dec(vBC, 2)) + t("pICMS", dec(p, 4)) + t("vICMS", dec(vICMS, 2)) + fcp)
+      : g("ICMS20", t("orig", orig) + t("CST", "20") + t("modBC", "3") + t("pRedBC", dec(pRed, 4)) + t("vBC", dec(vBC, 2)) + t("pICMS", dec(p, 4)) + t("vICMS", dec(vICMS, 2)) + fcp);
+    return { xml, vBC, vICMS, vFCP };
+  }
+  if (["40", "41", "50"].includes(sit)) return { xml: g("ICMS40", t("orig", orig) + t("CST", sit)), vBC: 0, vICMS: 0, vFCP: 0 };
+  if (sit === "60") return { xml: g("ICMS60", t("orig", orig) + t("CST", "60")), vBC: 0, vICMS: 0, vFCP: 0 };
+  throw falha("CST de ICMS " + sit + " não suportado no regime normal (use 00, 20, 40, 41, 50 ou 60)");
 }
-function pisCofins(grupo, cst) {
+function pisCofins(grupo, cst, base, aliq) {
   const P = grupo === "PIS" ? "PIS" : "COFINS";
+  if (cst === "01" || cst === "02") {
+    const p = pct(aliq);
+    if (!(p > 0)) throw falha("Alíquota de " + P + " não informada");
+    const v = r2(base * p / 100);
+    return { xml: g(P, g(P + "Aliq", t("CST", cst) + t("vBC", dec(base, 2)) + t("p" + P, dec(p, 4)) + t("v" + P, dec(v, 2)))), v };
+  }
+  return { xml: pisCofinsSemValor(P, cst), v: 0 };
+}
+function pisCofinsSemValor(P, cst) {
   if (["04", "05", "06", "07", "08", "09"].includes(cst)) return g(P, g(P + "NT", t("CST", cst)));
   if (["49", "50", "51", "52", "53", "54", "55", "56", "60", "61", "62", "63", "64", "65", "66", "67", "70", "71", "72", "73", "74", "75", "98", "99"].includes(cst))
     return g(P, g(P + "Outr", t("CST", cst) + t("vBC", "0.00") + t("p" + P, "0.0000") + t("v" + P, "0.00")));
-  throw falha("CST de " + P + " " + cst + " não suportado (use 49, 99 ou 04 a 09)");
+  throw falha("CST de " + P + " " + cst + " não suportado (use 01, 02, 04 a 09, 49 ou 99)");
+}
+
+// IBS/CBS (reforma tributaria) — obrigatorio no regime normal
+function ibsCbs(it, base) {
+  const r = it.ibscbs || {};
+  const cst = String(r.cst || "000").padStart(3, "0"), cClass = String(r.cClassTrib || "000001").padStart(6, "0");
+  if (!/^\d{3}$/.test(cst) || !/^\d{6}$/.test(cClass)) throw falha("CST/cClassTrib de IBS/CBS inválido");
+  const pUF = pct(r.pIBSUF), pMun = pct(r.pIBSMun), pCBS = pct(r.pCBS);
+  const vBC = r2(Math.max(0, base)), vUF = r2(vBC * pUF / 100), vMun = r2(vBC * pMun / 100), vCBS = r2(vBC * pCBS / 100);
+  const xml = g("IBSCBS", t("CST", cst) + t("cClassTrib", cClass) +
+    g("gIBSCBS", t("vBC", dec(vBC, 2)) +
+      g("gIBSUF", t("pIBSUF", dec(pUF, 4)) + t("vIBSUF", dec(vUF, 2))) +
+      g("gIBSMun", t("pIBSMun", dec(pMun, 4)) + t("vIBSMun", dec(vMun, 2))) +
+      t("vIBS", dec(r2(vUF + vMun), 2)) +
+      g("gCBS", t("pCBS", dec(pCBS, 4)) + t("vCBS", dec(vCBS, 2)))));
+  return { xml, vBC, vUF, vMun, vCBS };
 }
 
 // nota = objeto montado pelo app (mesmos nomes de campo do nfe.js)
@@ -61,7 +108,7 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
   if (so(em.cnpj).length !== 14) throw falha("CNPJ da empresa não configurado");
   if (so(em.cMun).length !== 7) throw falha("Código IBGE do município da empresa não configurado");
   if (!so(em.ie)) throw falha("Inscrição estadual da empresa não configurada");
-  if (String(em.crt || "1") === "3") throw falha("Regime normal (CRT 3) exige os campos de IBS/CBS da reforma tributária — ainda não suportado");
+  const crt = String(em.crt || "1");
   const tpAmb = ambiente === "producao" ? 1 : 2;
   const items = Array.isArray(nota.items) ? nota.items : [];
   if (!items.length) throw falha("Nota sem itens");
@@ -102,7 +149,10 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
     t("indIEDest", indIE) + (indIE === 1 ? t("IE", so(nota.inscricao_estadual_destinatario)) : "") +
     t("email", limpo(nota.email_destinatario, 60));
 
+  if (crt === "3" && nota.local_destino === 2 && nota.consumidor_final && Number(nota.indicador_inscricao_estadual_destinatario || 9) === 9)
+    throw falha("Regime normal: venda para consumidor final não contribuinte de outro estado exige DIFAL (grupo ICMSUFDest) — ainda não suportado. Fale com o contador.");
   let vProd = 0, vDesc = 0, vOutro = 0;
+  const T = { vBC: 0, vICMS: 0, vFCP: 0, vPIS: 0, vCOFINS: 0, vBCIBS: 0, vIBSUF: 0, vIBSMun: 0, vCBS: 0 };
   const det = items.map((it, i) => {
     const qtd = Number(it.quantidade_comercial) || 0, vUn = Number(it.valor_unitario_comercial) || 0;
     const vp = Number(dec(it.valor_bruto ?? qtd * vUn, 2));
@@ -118,19 +168,35 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
       t("qCom", decVar(qtd, 0, 4) || "0") + t("vUnCom", decVar(vUn, 2, 10)) + t("vProd", dec(vp, 2)) +
       t("cEANTrib", gtin) + t("uTrib", u) + t("qTrib", decVar(qtd, 0, 4)) + t("vUnTrib", decVar(vUn, 2, 10)) +
       (vd > 0 ? t("vDesc", dec(vd, 2)) : "") + (vo > 0 ? t("vOutro", dec(vo, 2)) : "") + t("indTot", "1");
-    const imposto = g("ICMS", icms(String(it.icms_situacao_tributaria || "102"), String(it.icms_origem ?? "0"))) +
-      pisCofins("PIS", String(it.pis_situacao_tributaria || "49").padStart(2, "0")) +
-      pisCofins("COFINS", String(it.cofins_situacao_tributaria || "49").padStart(2, "0"));
+    const base = r2(vp - vd + vo);
+    const ic = icms(String(it.icms_situacao_tributaria || (crt === "3" ? "00" : "102")), String(it.icms_origem ?? "0"), crt, base, it);
+    const basePC = r2(base - (it.excluir_icms_pis_cofins === false ? 0 : ic.vICMS));
+    const pis = pisCofins("PIS", String(it.pis_situacao_tributaria || "49").padStart(2, "0"), basePC, it.pis_aliquota);
+    const cof = pisCofins("COFINS", String(it.cofins_situacao_tributaria || "49").padStart(2, "0"), basePC, it.cofins_aliquota);
+    T.vBC += ic.vBC; T.vICMS += ic.vICMS; T.vFCP += ic.vFCP; T.vPIS += pis.v; T.vCOFINS += cof.v;
+    let rtc = "";
+    if (crt === "3") {
+      const ib = ibsCbs(it, base - ic.vICMS - ic.vFCP - pis.v - cof.v);
+      T.vBCIBS += ib.vBC; T.vIBSUF += ib.vUF; T.vIBSMun += ib.vMun; T.vCBS += ib.vCBS;
+      rtc = ib.xml;
+    }
+    const imposto = g("ICMS", ic.xml) + pis.xml + cof.xml + rtc;
     return '<det nItem="' + (i + 1) + '">' + g("prod", prod) + g("imposto", imposto) + "</det>";
   }).join("");
 
   vProd = Number(dec(vProd, 2)); vDesc = Number(dec(vDesc, 2)); vOutro = Number(dec(vOutro, 2));
   const vNF = Number(dec(vProd - vDesc + vOutro, 2));
   const z = "0.00";
+  for (const k of Object.keys(T)) T[k] = r2(T[k]);
+  const ibscbsTot = crt === "3" ? g("IBSCBSTot", t("vBCIBSCBS", dec(T.vBCIBS, 2)) +
+    g("gIBS", g("gIBSUF", t("vDif", z) + t("vDevTrib", z) + t("vIBSUF", dec(T.vIBSUF, 2))) +
+      g("gIBSMun", t("vDif", z) + t("vDevTrib", z) + t("vIBSMun", dec(T.vIBSMun, 2))) +
+      t("vIBS", dec(T.vIBSUF + T.vIBSMun, 2)) + t("vCredPres", z) + t("vCredPresCondSus", z)) +
+    g("gCBS", t("vDif", z) + t("vDevTrib", z) + t("vCBS", dec(T.vCBS, 2)) + t("vCredPres", z) + t("vCredPresCondSus", z))) : "";
   const total = g("total", g("ICMSTot",
-    t("vBC", z) + t("vICMS", z) + t("vICMSDeson", z) + t("vFCP", z) + t("vBCST", z) + t("vST", z) + t("vFCPST", z) + t("vFCPSTRet", z) +
+    t("vBC", dec(T.vBC, 2)) + t("vICMS", dec(T.vICMS, 2)) + t("vICMSDeson", z) + t("vFCP", dec(T.vFCP, 2)) + t("vBCST", z) + t("vST", z) + t("vFCPST", z) + t("vFCPSTRet", z) +
     t("vProd", dec(vProd, 2)) + t("vFrete", z) + t("vSeg", z) + t("vDesc", dec(vDesc, 2)) + t("vII", z) + t("vIPI", z) + t("vIPIDevol", z) +
-    t("vPIS", z) + t("vCOFINS", z) + t("vOutro", dec(vOutro, 2)) + t("vNF", dec(vNF, 2))));
+    t("vPIS", dec(T.vPIS, 2)) + t("vCOFINS", dec(T.vCOFINS, 2)) + t("vOutro", dec(vOutro, 2)) + t("vNF", dec(vNF, 2))) + ibscbsTot);
 
   const transp = g("transp", t("modFrete", String(nota.modalidade_frete ?? 9)));
 
