@@ -45,6 +45,9 @@ const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: 
     } else if (servico === "inut") {
       fs.writeFileSync(path.join(saida, "inutilizacao.xml"), b.replace(/^[\s\S]*?<inutNFe/, "<inutNFe").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
       r = '<retInutNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><infInut><tpAmb>2</tpAmb><verAplic>T</verAplic><cStat>102</cStat><xMotivo>Inutilizacao de numero homologado</xMotivo><cUF>25</cUF><nProt>325000000000001</nProt></infInut></retInutNFe>';
+    } else if (servico === "cad") {
+      fs.writeFileSync(path.join(saida, "conscad.xml"), b.replace(/^[\s\S]*?<ConsCad/, "<ConsCad").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
+      r = '<retConsCad xmlns="http://www.portalfiscal.inf.br/nfe" versao="2.00"><infCons><verAplic>T</verAplic><cStat>111</cStat><xMotivo>Consulta cadastro com uma ocorr&#xEA;ncia</xMotivo><UF>PE</UF><CNPJ>' + tag(b, "CNPJ") + '</CNPJ><dhCons>2026-12-15T20:00:00-03:00</dhCons><cUF>26</cUF><infCad><IE>066549914</IE><CNPJ>' + tag(b, "CNPJ") + '</CNPJ><UF>PE</UF><cSit>0</cSit><indCredNFe>0</indCredNFe><indCredCTe>0</indCredCTe><xNome>LOJA TESTE DE COSM&#xC9;TICOS</xNome><dUltSit>2026-01-10</dUltSit></infCad></infCons></retConsCad>';
     } else if (servico === "stat") {
       r = '<retConsStatServ xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><cStat>107</cStat><xMotivo>Servico em Operacao</xMotivo></retConsStatServ>';
     }
@@ -121,6 +124,10 @@ srv.listen(0, async () => {
 
     const st = await svc.status({ sefaz: true });
     ok(st.sefaz && st.sefaz.cStat === "107", "status da SEFAZ: " + (st.sefaz && st.sefaz.xMotivo));
+    const cad = await svc.cadastro({ uf: "PE", doc: "24402090000105" });
+    ok(cad.disponivel && cad.lista.length === 1 && cad.lista[0].ie === "066549914" && cad.lista[0].situacao === "0" && cad.ativas.length === 0 && /COSMÉTICOS/.test(cad.lista[0].nome), "consulta cadastro: IE e situacao do cliente");
+    const { urlCadastro } = await import("../lib/sefaz.mjs");
+    ok(urlCadastro("AM") === "" && /svrs/.test(urlCadastro("PB")) && /sefaz\.pe/.test(urlCadastro("PE")), "consulta cadastro: PE direto, PB pela SVRS, UF sem servico avisa");
     const z = await svc.zipMes({ mes: r1.dhEmi.slice(0, 7), ambiente: "homologacao" });
     fs.writeFileSync(path.join(saida, "mes.zip"), z.zip);
     ok(z.quantidade === 2, "ZIP do mes para o contador com " + z.quantidade + " notas");

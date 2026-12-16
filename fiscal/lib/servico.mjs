@@ -1,7 +1,7 @@
 // Regras do emissor: certificado, emitente, numeracao e o ciclo de vida de cada nota.
 import { lerPfx, resumoCert, cifrar, decifrar } from "./certificado.mjs";
 import { montarNFe, nfeAssinada, montarEvento, eventoAssinado, montarInutilizacao, inutilizacaoAssinada, CUF } from "./nfe.mjs";
-import { chamar, urlServico, msgAutorizacao, msgConsulta, msgStatus, msgEvento, lerProtocolo, lerEvento, nfeProc, procEvento, desentidade } from "./sefaz.mjs";
+import { chamar, urlServico, msgAutorizacao, msgConsulta, msgStatus, msgEvento, lerProtocolo, lerEvento, nfeProc, procEvento, desentidade, urlCadastro, msgCadastro, lerCadastro } from "./sefaz.mjs";
 import { comTrava } from "./armazem.mjs";
 import { tag, bloco } from "./xml.mjs";
 import { zipSync, strToU8 } from "fflate";
@@ -348,5 +348,20 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     return { zip: zipSync(arquivos), quantidade: resumo.length };
   }
 
-  return { ambienteAtual, salvarCertificado, salvarEmitente, salvarNumeracao, emitir, consultar, cancelar, cce, inutilizar, status, arquivo, zipMes, cert };
+  // ---------- consulta cadastro (IE do cliente na SEFAZ) ----------
+  async function cadastro({ uf, doc }) {
+    uf = String(uf || "").toUpperCase(); doc = so(doc);
+    if (![11, 14].includes(doc.length)) throw erroUsuario("Informe CNPJ ou CPF completo");
+    const u = urlCadastro(uf, sefazBase);
+    if (!u) return { disponivel: false, uf, mensagem: "A SEFAZ de " + (uf || "?") + " não oferece consulta de inscrição estadual por sistema. Confira no Sintegra." };
+    const c = await cert();
+    let resp;
+    try { resp = await chamar({ url: u, servico: "cad", xml: msgCadastro(uf, doc), cert: c, caExtra, timeoutMs: 8000 }); }
+    catch (e) { if (e.rede) return { disponivel: false, uf, mensagem: "Consulta da SEFAZ fora do ar agora: " + e.message }; throw e; }
+    const r = lerCadastro(resp);
+    const ativas = r.lista.filter((x) => x.situacao === "1" && x.ie && !/ISENT/i.test(x.ie));
+    return { disponivel: true, uf, cStat: r.cStat, xMotivo: r.xMotivo, lista: r.lista, ativas, naoEncontrado: r.cStat === "259" || (!r.lista.length && /n[aã]o cadastrado/i.test(r.xMotivo)) };
+  }
+
+  return { ambienteAtual, salvarCertificado, salvarEmitente, salvarNumeracao, emitir, consultar, cancelar, cce, inutilizar, status, arquivo, zipMes, cert, cadastro };
 }

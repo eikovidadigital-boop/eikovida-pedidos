@@ -14,7 +14,30 @@ const SERVICO = {
   stat: ["NFeStatusServico4", "nfeStatusServicoNF"],
   evt: ["NFeRecepcaoEvento4", "nfeRecepcaoEvento"],
   inut: ["NFeInutilizacao4", "nfeInutilizacaoNF"],
+  cad: ["CadConsultaCadastro4", "consultaCadastro"],
 };
+
+// Consulta cadastro de contribuinte (IE do cliente) — so as UF que oferecem o servico.
+// Usa sempre o cadastro REAL (producao): e so leitura e o de homologacao nem sempre existe.
+const CADASTRO = {
+  PE: "https://nfe.sefaz.pe.gov.br/nfe-service/services/CadConsultaCadastro4",
+  BA: "https://nfe.sefaz.ba.gov.br/webservices/CadConsultaCadastro4/CadConsultaCadastro4.asmx",
+  GO: "https://nfe.sefaz.go.gov.br/nfe/services/CadConsultaCadastro4",
+  MG: "https://nfe.fazenda.mg.gov.br/nfe2/services/CadConsultaCadastro4",
+  MS: "https://nfe.sefaz.ms.gov.br/ws/CadConsultaCadastro4",
+  MT: "https://nfe.sefaz.mt.gov.br/nfews/v2/services/CadConsultaCadastro4",
+  PR: "https://nfe.sefa.pr.gov.br/nfe/CadConsultaCadastro4",
+  SP: "https://nfe.fazenda.sp.gov.br/ws/cadconsultacadastro4.asmx",
+  RS: "https://cad.svrs.rs.gov.br/ws/cadconsultacadastro/cadconsultacadastro4.asmx",
+};
+const CADASTRO_SVRS = ["AC", "PB", "RN", "SC"];
+export function urlCadastro(uf, sobrescrever) {
+  if (sobrescrever) return sobrescrever.replace(/\/$/, "") + "/cad";
+  uf = String(uf || "").toUpperCase();
+  if (CADASTRO[uf]) return CADASTRO[uf];
+  if (CADASTRO_SVRS.includes(uf)) return "https://cad.svrs.rs.gov.br/ws/cadconsultacadastro/cadconsultacadastro4.asmx";
+  return "";
+}
 let CAS = null;
 function cas(extra) {
   if (!CAS) CAS = [...tls.rootCertificates, ...CADEIA_ICP];
@@ -77,6 +100,10 @@ export const msgStatus = (cUF, tpAmb) =>
 export const msgEvento = (eventoXml, idLote) =>
   '<envEvento xmlns="' + NS_NFE + '" versao="1.00"><idLote>' + idLote + "</idLote>" + eventoXml + "</envEvento>";
 
+export const msgCadastro = (uf, doc) =>
+  '<ConsCad xmlns="' + NS_NFE + '" versao="2.00"><infCons><xServ>CONS-CAD</xServ><UF>' + uf + "</UF>" +
+  (String(doc).length === 14 ? "<CNPJ>" + doc + "</CNPJ>" : "<CPF>" + doc + "</CPF>") + "</infCons></ConsCad>";
+
 // ---- leitura das respostas ----
 // a SEFAZ manda acentos como entidade XML (Rejei&#xE7;&#xE3;o): devolve o texto legivel
 export function desentidade(v) {
@@ -113,4 +140,23 @@ export function procEvento(eventoXml, retXml) {
   let r = retXml.replace(/<(\/?)\w+:/g, "<$1").replace(/\sxmlns:\w+="[^"]*"/g, "");
   if (!/^<retEvento[^>]*xmlns=/.test(r)) r = r.replace(/^<retEvento/, '<retEvento xmlns="' + NS_NFE + '"');
   return '<?xml version="1.0" encoding="UTF-8"?><procEventoNFe xmlns="' + NS_NFE + '" versao="1.00">' + eventoXml + r + "</procEventoNFe>";
+}
+
+// resposta da consulta cadastro: lista de inscricoes do documento na UF
+export function lerCadastro(resp) {
+  const ret = bloco(resp, "retConsCad");
+  const cons = tag(ret, "infCons");
+  const lista = [];
+  const re = /<(?:\w+:)?infCad>([\s\S]*?)<\/(?:\w+:)?infCad>/g; let m;
+  while ((m = re.exec(cons))) {
+    const c = m[1];
+    lista.push({
+      ie: tag(c, "IE"), cnpj: tag(c, "CNPJ"), cpf: tag(c, "CPF"), uf: tag(c, "UF"),
+      situacao: tag(c, "cSit"), credNFe: tag(c, "indCredNFe"), nome: desentidade(tag(c, "xNome")),
+      fantasia: desentidade(tag(c, "xFant")), regime: desentidade(tag(c, "xRegApur")),
+      inicio: tag(c, "dIniAtiv"), ultSit: tag(c, "dUltSit"), baixa: tag(c, "dBaixa"),
+      municipio: desentidade(tag(c, "xMun")), cMun: tag(c, "cMun"),
+    });
+  }
+  return { cStat: tag(cons, "cStat") || tag(ret, "cStat"), xMotivo: desentidade(tag(cons, "xMotivo") || tag(ret, "xMotivo")), lista };
 }
