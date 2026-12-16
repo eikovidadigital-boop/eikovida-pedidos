@@ -626,7 +626,7 @@ function viewFiscal() {
     <label class="lb">Endereço do servidor</label>
     <input class="inp" id="nfeServidor" autocomplete="off" inputmode="url" value="${esc(servidorFiscal() || SERVIDOR_SUGERIDO)}" placeholder="${SERVIDOR_SUGERIDO}"/>
     <label class="lb" style="margin-top:8px;display:block">Senha da área fiscal</label>
-    <div class="row"><input class="inp" id="nfeChave" type="password" autocomplete="off" value="${esc(chaveFiscal())}" placeholder="a mesma cadastrada no Netlify (NFE_CHAVE)" style="margin-top:0"/>
+    <div class="row"><input class="inp" id="nfeChave" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore value="${esc(chaveFiscal())}" placeholder="a mesma cadastrada no Netlify (NFE_CHAVE)" style="margin-top:0"/>
     <button class="btn btn-o" onclick="gerarSenhaFiscal()">🎲 Gerar</button></div>
     <div style="font-size:11px;color:#777;margin-top:4px">"Gerar" cria uma senha forte e copia: cole no Netlify na variável NFE_CHAVE.</div>
     <div class="row" style="margin-top:8px"><button class="btn btn-v btn-sm" style="flex:1" onclick="salvarConexaoFiscal()">Salvar e conectar</button>
@@ -642,9 +642,13 @@ function viewFiscal() {
     <div style="font-weight:700;font-size:14px;margin-bottom:6px">📜 Certificado digital A1</div>
     ${ce ? `<div style="font-size:13px;margin-bottom:8px;${ce.vencido ? "color:#d33" : ""}"><b>${esc(ce.nome || "")}</b><br>CNPJ ${esc(ce.cnpj)} · válido até <b>${esc(new Date(ce.validoAte).toLocaleDateString("pt-BR"))}</b> (${ce.vencido ? "VENCIDO" : ce.diasRestantes + " dias"})</div>`
       : `<div style="font-size:13px;color:#b45309;margin-bottom:8px">${esc(st.erroCert || "Nenhum certificado enviado.")}</div>`}
-    <div style="font-size:12px;color:#555;margin-bottom:6px">Arquivo .pfx (ou .p12) e a senha dele. Vai cifrado para o servidor fiscal da Eiko Vida; não fica no aparelho nem no Firebase.</div>
-    <input class="inp" id="nfeArqCert" type="file" accept=".pfx,.p12,application/x-pkcs12"/>
-    <input class="inp" id="nfeSenhaCert" type="password" autocomplete="off" placeholder="Senha do certificado" style="margin-top:6px"/>
+    <div style="font-size:12px;color:#555;margin-bottom:6px">Vai cifrado para o servidor fiscal da Eiko Vida; não fica no aparelho nem no Firebase.</div>
+    <label class="lb" style="font-weight:700">1. Arquivo do certificado (.pfx ou .p12)</label>
+    <input class="inp" id="nfeArqCert" type="file" accept=".pfx,.p12,application/x-pkcs12" style="margin-top:2px"/>
+    <label class="lb" style="font-weight:700;display:block;margin-top:10px">2. Senha do certificado</label>
+    <div style="font-size:12px;color:#555">A senha que a certificadora entregou junto com o arquivo (não é a senha do app nem a da área fiscal).</div>
+    <div class="row" style="margin-top:2px"><input class="inp" id="nfeSenhaCert" type="password" name="senha-certificado-a1" autocomplete="new-password" data-lpignore="true" data-1p-ignore placeholder="Digite a senha do certificado" style="margin-top:0;border:2px solid #b45309" onkeydown="this.dataset.dig='1'" onpaste="this.dataset.dig='1'"/>
+    <button class="btn btn-g btn-sm" type="button" style="flex:0 0 auto" onclick="const i=document.getElementById('nfeSenhaCert');i.type=i.type==='password'?'text':'password';this.textContent=i.type==='password'?'👁 Mostrar':'🙈 Ocultar'">👁 Mostrar</button></div>
     <button class="btn btn-v btn-sm" style="width:100%;margin-top:8px" onclick="enviarCertificado()">${ce ? "Trocar certificado" : "Enviar certificado"}</button>
   </div>`;
 
@@ -770,6 +774,7 @@ function viewFiscal() {
     <button class="btn btn-v" onclick="baixarZipMes()">Baixar ZIP</button></div>
   </div>`;
 
+  setTimeout(limparSenhaCertAuto, 300); setTimeout(limparSenhaCertAuto, 1500);
   return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${certificado}${emitente}${numeracao}${regras}${prods}${contador}`;
 }
 
@@ -799,13 +804,21 @@ async function testarSefaz() {
 function lerArquivoBase64(f) {
   return new Promise((ok, erro) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(",")[1] || ""); r.onerror = () => erro(new Error("Não consegui ler o arquivo")); r.readAsDataURL(f); });
 }
+// o navegador costuma preencher sozinho campo de senha com a senha salva do app: apaga o que nao foi digitado
+function limparSenhaCertAuto() {
+  const i = document.getElementById("nfeSenhaCert");
+  if (i && i.value && i.dataset.dig !== "1") i.value = "";
+}
+
 async function enviarCertificado() {
   const inp = document.getElementById("nfeArqCert");
   const f = inp && inp.files && inp.files[0];
   if (!f) { toast("Escolha o arquivo .pfx do certificado"); return; }
   if (f.size > 50000) { toast("Arquivo grande demais para ser um certificado A1"); return; }
-  const senha = String((document.getElementById("nfeSenhaCert") || {}).value || "");
-  if (!senha) { toast("Digite a senha do certificado"); return; }
+  const campoSenha = document.getElementById("nfeSenhaCert");
+  if (campoSenha && campoSenha.value && campoSenha.dataset.dig !== "1") campoSenha.value = "";
+  const senha = String((campoSenha || {}).value || "");
+  if (!senha) { toast("Digite a senha do certificado no campo 2 (a que veio com o arquivo)"); if (campoSenha) campoSenha.focus(); return; }
   // o nome do arquivo costuma trazer o CNPJ: avisa se nao for o da empresa cadastrada no app
   const cnpjArq = (String(f.name).match(/\d{14}/) || [""])[0];
   const cnpjEmp = soDig((typeof empresa !== "undefined" && empresa.cnpj) || (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.cnpj) || "");
