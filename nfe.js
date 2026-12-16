@@ -20,6 +20,7 @@ const FISCAL_PADRAO = {
   cfopStDentro: "5405", cfopStFora: "6404",
   icmsSit: "102", origem: "0", pisCst: "49", cofinsCst: "49",
   modalidadeFrete: "9", presenca: "9",
+  pTribAprox: "", fonteTribAprox: "IBPT", ufsSemRetencaoSt: "",
   infCompl: "DOCUMENTO EMITIDO POR ME OU EPP OPTANTE PELO SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI.",
   conferido: false,
   // regime normal (Lucro Presumido / Lucro Real)
@@ -201,6 +202,12 @@ function montarNota(o) {
   const dentro = uf === ufEmit;
   if (!dentro && consumidorFinal) avisos.push("Venda para outro estado a consumidor final: pode gerar DIFAL a recolher. Confirme com o contador.");
 
+  // Lei 12.741: valor aproximado dos tributos na venda a consumidor final (% informado pelo contador)
+  const pTrib = Number(String(cfg.pTribAprox || "").replace(",", "."));
+  if (consumidorFinal && !(pTrib > 0)) avisos.push("Venda a consumidor final: a nota sai sem o valor aproximado dos tributos (Lei 12.741). Peça ao contador o % e preencha em Menu › Nota Fiscal › Regras fiscais.");
+  // frete: pedido com transportadora mas regra "sem frete"
+  if (String(o.transportadora || "").trim() && String(cfg.modalidadeFrete || "9") === "9") avisos.push("O pedido tem transportadora, mas a nota sai como \"sem frete\". Se a mercadoria vai por transportadora, ajuste o frete em Menu › Nota Fiscal › Regras fiscais.");
+
   // itens
   const normal = regimeNormal();
   const SITS = normal ? SIT_NORMAL : SIT_SIMPLES;
@@ -256,10 +263,16 @@ function montarNota(o) {
     const gt = gtinOk(p.codbarras);
     if (gt && !gtinDvOk(gt)) erros.push("Código de barras errado no produto " + nome + " (" + gt + "): o último dígito não confere. Corrija pela etiqueta do produto em Produtos ou apague o código.");
     else if (gt) it.codigo_barras_comercial = gt;
+    if (consumidorFinal && pTrib > 0) it.valor_total_tributos = cent((it.valor_bruto || 0) * pTrib / 100);
     if (soDig(p.cest).length === 7) it.cest = soDig(p.cest);
     else if (st) erros.push("Produto com ICMS por ST sem CEST (a SEFAZ recusa a nota): " + nome + ". Preencha o CEST de 7 dígitos em Menu › Nota Fiscal › Produtos fiscais.");
     items.push(it);
   });
+
+  // ST para outro estado: este emissor nao retem ICMS-ST (CSOSN 201/202 / CST 10)
+  const ufsSemRet = String(cfg.ufsSemRetencaoSt || "").toUpperCase().split(/[^A-Z]+/).filter(Boolean);
+  if (!dentro && indIE === 1 && !ufsSemRet.includes(uf) && lista.some((i) => /^33/.test(soDig(((typeof produtoDoItem === "function" ? produtoDoItem(i) : null) || {}).ncm))))
+    avisos.push("Cosmético para lojista de " + uf + ": alguns estados exigem que a Eiko Vida retenha o ICMS-ST na nota, e este emissor ainda não faz essa retenção. Confirme com o contador; se " + uf + " não exige, coloque " + uf + " em Menu › Nota Fiscal › Regras fiscais › Estados sem retenção de ST.");
 
   // desconto ou acrescimo do pedido, rateado entre os itens
   const bruto = cent(items.reduce((s, it) => s + it.valor_bruto, 0));
@@ -318,7 +331,9 @@ function montarNota(o) {
     });
     nota.numero_fatura = String(o.numero || "1");
   }
-  const inf = [normal && /SIMPLES NACIONAL/i.test(cfg.infCompl || "") ? "" : String(cfg.infCompl || "").trim(), o.numero ? "Pedido nº " + o.numero + "." : "", o.ordemCompra ? "Ordem de compra: " + o.ordemCompra + "." : ""].filter(Boolean).join(" ");
+  const vTribTot = cent(items.reduce((t, it) => t + (it.valor_total_tributos || 0), 0));
+  const txtTrib = vTribTot > 0 ? "Valor aproximado dos tributos: " + brl(vTribTot) + " (" + String(pTrib).replace(".", ",") + "%). Fonte: " + String(cfg.fonteTribAprox || "IBPT").slice(0, 40) + "." : "";
+  const inf = [normal && /SIMPLES NACIONAL/i.test(cfg.infCompl || "") ? "" : String(cfg.infCompl || "").trim(), txtTrib, o.numero ? "Pedido nº " + o.numero + "." : "", o.ordemCompra ? "Ordem de compra: " + o.ordemCompra + "." : ""].filter(Boolean).join(" ");
   if (inf) nota.informacoes_adicionais_contribuinte = inf.slice(0, 2000);
 
   return { nota, erros: [...new Set(erros)], avisos: [...new Set(avisos)], cli, total };
@@ -439,7 +454,9 @@ function desenharNFe(id) {
   }
   if (n && n.status === "denegado") {
     h += `<div class="card" style="border:2px solid #d33;background:#fff5f5"><b style="color:#d33">Uso denegado pela SEFAZ</b>
-      <div style="font-size:13px;margin-top:6px">${esc(desEnt(n.mensagem))}</div><div style="font-size:12px;margin-top:6px">${/destinat/i.test(desEnt(n.mensagem)) ? "A SEFAZ aponta irregularidade na inscrição estadual do <b>cliente</b> (IE suspensa, baixada ou inapta). O número desta nota fica registrado como denegado. Não fature para este cliente até ele regularizar; confirme a situação com o contador." : "Há irregularidade cadastral do emitente ou do cliente na SEFAZ. Fale com o contador antes de emitir de novo."}</div></div>`;
+      <div style="font-size:13px;margin-top:6px">${esc(desEnt(n.mensagem))}</div><div style="font-size:12px;margin-top:6px">${/destinat/i.test(desEnt(n.mensagem)) ? "A SEFAZ aponta irregularidade na inscrição estadual do <b>cliente</b> (IE suspensa, baixada ou inapta). O número desta nota fica registrado como denegado. Não fature para este cliente até ele regularizar; confirme a situação com o contador." : "Há irregularidade cadastral do emitente ou do cliente na SEFAZ. Fale com o contador antes de emitir de novo."}</div>
+      <div style="font-size:12px;color:#555;margin-top:6px">O XML da denegação também tem guarda de 5 anos e vai no ZIP do contador.</div>
+      <button class="btn btn-g btn-sm" style="width:100%;margin-top:8px" onclick="baixarXmlNFe('${id}','xml')">🗂️ XML da denegação</button></div>`;
   }
   if (n && n.status === "rejeitada") {
     h += `<div class="card" style="border:2px solid #d33;background:#fff5f5"><b style="color:#d33">A SEFAZ não autorizou a última tentativa</b>
@@ -870,6 +887,11 @@ function viewFiscal() {
     ${normal ? blocoNormal : blocoSimples}
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">Frete</label><select class="inp" id="fsFre">${opt({ "9": "9 - Sem frete", "0": "0 - Por conta do emitente (CIF)", "1": "1 - Por conta do cliente (FOB)" }, c.modalidadeFrete)}</select></div>
     <div><label class="lb">Presença do comprador</label><select class="inp" id="fsPre">${opt({ "9": "9 - Não presencial", "1": "1 - Presencial", "2": "2 - Internet" }, c.presenca)}</select></div></div>
+    <div class="fgrid" style="margin-top:8px"><div><label class="lb">Tributos aproximados % (consumidor final)</label><input class="inp" id="fsTrib12741" inputmode="decimal" value="${esc(c.pTribAprox || "")}" placeholder="pergunte ao contador"/></div>
+    <div><label class="lb">Fonte do %</label><input class="inp" id="fsTribFonte" value="${esc(c.fonteTribAprox || "IBPT")}"/></div></div>
+    <div style="font-size:11px;color:#555;margin-top:4px">Lei 12.741: na venda a consumidor final, a nota mostra o valor aproximado dos tributos.</div>
+    <label class="lb" style="margin-top:8px;display:block">Estados sem retenção de ST (conferidos pelo contador)</label><input class="inp" id="fsUfsSt" value="${esc(c.ufsSemRetencaoSt || "")}" placeholder="ex.: PB, PE, RN"/>
+    <div style="font-size:11px;color:#555;margin-top:4px">Venda de cosmético para lojista de outro estado fora desta lista mostra um aviso antes de emitir.</div>
     <label class="lb" style="margin-top:8px;display:block">Informações complementares (saem em toda nota)</label><textarea class="inp" id="fsInf" rows="3">${esc(normal && /SIMPLES NACIONAL/.test(c.infCompl) ? "" : c.infCompl)}</textarea>
     <label style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;font-weight:700"><input type="checkbox" id="fsOk" ${c.conferido ? "checked" : ""}/> Regras conferidas pelo contador</label>
     <button class="btn btn-v" style="width:100%;margin-top:10px" onclick="salvarRegrasFiscais()">Salvar regras fiscais</button>
@@ -899,6 +921,8 @@ function viewFiscal() {
   </div>`;
 
   const mesAtual = new Date().toISOString().slice(0, 7);
+  const pend = (st.backup && st.backup.pendentes) || [];
+  const avisoBackup = pend.length ? `<div class="card" style="border:2px solid #b45309;background:#fffbeb;font-size:13px"><b>Cópia dos XML pendente:</b> baixe o ZIP de ${pend.map((m) => m.split("-").reverse().join("/")).join(", ")} em "XMLs para o contador" (no fim desta tela) e mande ao contador. É a cópia de segurança da guarda de 5 anos.</div>` : "";
   const contador = `<div class="card">
     <div style="font-weight:700;font-size:14px;margin-bottom:4px">🗃️ XMLs para o contador</div>
     <div style="font-size:12px;color:#555;margin-bottom:8px">Os XML ficam guardados no servidor fiscal (guarda obrigatória de 5 anos). Todo mês, baixe o ZIP e mande para o contador — serve também de cópia de segurança.</div>
@@ -907,7 +931,7 @@ function viewFiscal() {
   </div>`;
 
   setTimeout(limparSenhaCertAuto, 300); setTimeout(limparSenhaCertAuto, 1500);
-  return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${certificado}${emitente}${numeracao}${regras}${prods}${contador}`;
+  return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${avisoBackup}${certificado}${emitente}${numeracao}${regras}${prods}${contador}`;
 }
 
 function gerarSenhaFiscal() {
@@ -1045,6 +1069,8 @@ function salvarRegrasFiscais() {
     cfopDentro: soDig(val("fsC1")), cfopFora: soDig(val("fsC2")), cfopForaNaoContrib: soDig(val("fsC3")),
     cfopStDentro: soDig(val("fsC4")), cfopStFora: soDig(val("fsC5")),
     origem: val("fsOri"), modalidadeFrete: val("fsFre"), presenca: val("fsPre"), infCompl: val("fsInf"),
+    pTribAprox: num("fsTrib12741", c.pTribAprox), fonteTribAprox: val("fsTribFonte") || "IBPT",
+    ufsSemRetencaoSt: String(val("fsUfsSt") || "").toUpperCase().split(/[^A-Z]+/).filter((u) => UFS.includes(u)).join(", "),
     conferido: !!(document.getElementById("fsOk") || {}).checked,
     servidor: (fiscalCfg || {}).servidor || servidorFiscal(),
   });
@@ -1062,6 +1088,7 @@ function salvarRegrasFiscais() {
     });
     if (["00", "20"].includes(o.icmsCst) && !(Number(o.aliqInterna) > 0)) { toast("Informe a alíquota interna de ICMS"); return; }
   }
+  if (o.pTribAprox && !(Number(o.pTribAprox) > 0 && Number(o.pTribAprox) < 100)) { toast("Tributos aproximados: informe um % entre 0 e 100"); return; }
   const ruins = ["cfopDentro", "cfopFora", "cfopForaNaoContrib", "cfopStDentro", "cfopStFora"].filter((k) => !/^\d{4}$/.test(o[k]));
   if (ruins.length) { toast("CFOP precisa ter 4 dígitos"); return; }
   if (!nuvemOk()) { toast("Precisa de internet para salvar"); return; }

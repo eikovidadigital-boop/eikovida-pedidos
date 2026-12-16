@@ -140,7 +140,11 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
       Object.assign(rec, { status: "cancelado", cStat, xMotivo: desentidade(tag(resp, "xMotivo")) });
       if (prot && !rec.nProt) rec.nProt = tag(inf, "nProt");
     } else if (DENEGADA.includes(cStat) || DENEGADA.includes(cProt)) {
+      // nota denegada tambem tem guarda de 5 anos: XML com o protocolo da denegacao
+      const assinada = prot ? await arm.getText("xml/" + amb + "/" + rec.chave + "-assinada.xml") : "";
+      if (assinada) await arm.setText("xml/" + amb + "/" + rec.chave + "-nfe.xml", nfeProc(assinada, prot));
       Object.assign(rec, { status: "denegado", cStat: cProt || cStat, xMotivo: desentidade(tag(inf, "xMotivo") || tag(resp, "xMotivo")) });
+      if (prot) Object.assign(rec, { nProt: tag(inf, "nProt") || rec.nProt, dhRecbto: tag(inf, "dhRecbto") || rec.dhRecbto });
     } else if (cStat === "217") {
       Object.assign(rec, { status: "rejeitada", cStat, xMotivo: "A nota não chegou à SEFAZ. Pode emitir de novo (mesmo número)." });
     } else {
@@ -201,7 +205,12 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
           rec.status = "pular";
           continue;
         }
-        if (DENEGADA.includes(p.cStat)) { rec.status = "denegado"; return gravar(amb, rec); }
+        if (DENEGADA.includes(p.cStat)) {
+          // nota denegada tambem tem guarda de 5 anos: XML com o protocolo da denegacao
+          if (p.prot) await arm.setText("xml/" + amb + "/" + rec.chave + "-nfe.xml", nfeProc(assinada, p.prot));
+          Object.assign(rec, { status: "denegado", nProt: p.nProt, dhRecbto: p.dhRecbto });
+          return gravar(amb, rec);
+        }
         rec.status = "rejeitada";
         return gravar(amb, rec);
       }
@@ -297,8 +306,8 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     return out;
   }
   // numeros reservados por este sistema que ficaram sem nota (precisam ser inutilizados)
-  async function buracos(amb) {
-    const lista = await notas(amb);
+  async function buracos(amb, lista) {
+    lista = lista || (await notas(amb));
     return lista.filter((r) => r.status === "rejeitada" && r.numero && r.atualizadoEm && Date.now() - new Date(r.atualizadoEm).getTime() > 864e5)
       .map((r) => ({ serie: r.serie, numero: r.numero, ref: r.ref, motivo: r.xMotivo }));
   }
@@ -308,7 +317,8 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     let certificado = null, erroCert = "";
     try { certificado = resumoCert(await cert()); } catch (e) { erroCert = e.message; }
     const em = await arm.getJSON("config/emitente");
-    const out = { ok: true, ambiente: amb, certificado, erroCert, emitente: em, numeracao: await numeracao(), buracos: await buracos(amb) };
+    const lista = await notas(amb);
+    const out = { ok: true, ambiente: amb, certificado, erroCert, emitente: em, numeracao: await numeracao(), buracos: await buracos(amb, lista), backup: await backupPendente(amb, lista) };
     if (sefaz && certificado && em) {
       try {
         const resp = await enviar(em.uf, amb, "stat", msgStatus(CUF[em.uf], tpAmb(amb)), await cert());
@@ -328,6 +338,16 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     return { xml, nome: rec.chave + suf };
   }
 
+  // copia de seguranca: meses ja encerrados com nota cujo ZIP nunca foi baixado
+  const FINAL = ["autorizado", "cancelado", "denegado"];
+  async function backupPendente(amb, lista) {
+    const baixados = (await arm.getJSON("backup/zips")) || {};
+    const mesAtual = new Date(agora().getTime() - 3 * 3600e3).toISOString().slice(0, 7);
+    const meses = new Set(lista.filter((r) => FINAL.includes(r.status) && r.dhEmi).map((r) => String(r.dhEmi).slice(0, 7)));
+    const pendentes = [...meses].filter((m) => m < mesAtual && !baixados[amb + ":" + m]).sort();
+    return { pendentes, ultimo: Object.keys(baixados).filter((k) => k.startsWith(amb + ":")).sort().pop()?.split(":")[1] || "" };
+  }
+
   // XMLs de um mes (para o contador), em ZIP
   async function zipMes({ mes, ambiente }) {
     const amb = ambiente === "homologacao" ? "homologacao" : "producao";
@@ -344,6 +364,11 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
       resumo.push([r.serie, r.numero, r.dhEmi, r.status, r.doc, '"' + String(r.cliente || "").replace(/"/g, "'") + '"', Number(r.valor || 0).toFixed(2).replace(".", ","), r.chave].join(";"));
     }
     for (const k of await arm.list("xml/" + amb + "/inut-")) { const x = await arm.getText(k); if (x) arquivos[k.split("/").pop()] = strToU8(x); }
+    if (resumo.length) {
+      const baixados = (await arm.getJSON("backup/zips")) || {};
+      baixados[amb + ":" + mes] = agora().toISOString();
+      await arm.setJSON("backup/zips", baixados);
+    }
     arquivos["resumo-" + mes + ".csv"] = strToU8("serie;numero;emissao;situacao;cnpj_cpf;cliente;valor;chave\n" + resumo.sort().join("\n") + "\n");
     return { zip: zipSync(arquivos), quantidade: resumo.length };
   }

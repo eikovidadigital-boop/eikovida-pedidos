@@ -163,7 +163,7 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
 
   if (crt === "3" && nota.local_destino === 2 && nota.consumidor_final && Number(nota.indicador_inscricao_estadual_destinatario || 9) === 9)
     throw falha("Regime normal: venda para consumidor final não contribuinte de outro estado exige DIFAL (grupo ICMSUFDest) — ainda não suportado. Fale com o contador.");
-  let vProd = 0, vDesc = 0, vOutro = 0;
+  let vProd = 0, vDesc = 0, vOutro = 0, vTotTrib = 0;
   const T = { vBC: 0, vICMS: 0, vFCP: 0, vPIS: 0, vCOFINS: 0, vBCIBS: 0, vIBSUF: 0, vIBSMun: 0, vCBS: 0 };
   const det = items.map((it, i) => {
     const qtd = Number(it.quantidade_comercial) || 0, vUn = Number(it.valor_unitario_comercial) || 0;
@@ -192,7 +192,10 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
       T.vBCIBS += ib.vBC; T.vIBSUF += ib.vUF; T.vIBSMun += ib.vMun; T.vCBS += ib.vCBS;
       rtc = ib.xml;
     }
-    const imposto = g("ICMS", ic.xml) + pis.xml + cof.xml + rtc;
+    // Lei 12.741 (venda a consumidor final): valor aproximado dos tributos do item
+    const vTrib = Number(it.valor_total_tributos) > 0 ? Number(dec(it.valor_total_tributos, 2)) : 0;
+    vTotTrib += vTrib;
+    const imposto = (vTrib > 0 ? t("vTotTrib", dec(vTrib, 2)) : "") + g("ICMS", ic.xml) + pis.xml + cof.xml + rtc;
     return '<det nItem="' + (i + 1) + '">' + g("prod", prod) + g("imposto", imposto) + "</det>";
   }).join("");
 
@@ -208,7 +211,8 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
   const total = g("total", g("ICMSTot",
     t("vBC", dec(T.vBC, 2)) + t("vICMS", dec(T.vICMS, 2)) + t("vICMSDeson", z) + t("vFCP", dec(T.vFCP, 2)) + t("vBCST", z) + t("vST", z) + t("vFCPST", z) + t("vFCPSTRet", z) +
     t("vProd", dec(vProd, 2)) + t("vFrete", z) + t("vSeg", z) + t("vDesc", dec(vDesc, 2)) + t("vII", z) + t("vIPI", z) + t("vIPIDevol", z) +
-    t("vPIS", dec(T.vPIS, 2)) + t("vCOFINS", dec(T.vCOFINS, 2)) + t("vOutro", dec(vOutro, 2)) + t("vNF", dec(vNF, 2))) + ibscbsTot);
+    t("vPIS", dec(T.vPIS, 2)) + t("vCOFINS", dec(T.vCOFINS, 2)) + t("vOutro", dec(vOutro, 2)) + t("vNF", dec(vNF, 2)) +
+    (vTotTrib > 0 ? t("vTotTrib", dec(vTotTrib, 2)) : "")) + ibscbsTot);
 
   const transp = g("transp", t("modFrete", String(nota.modalidade_frete ?? 9)));
 
