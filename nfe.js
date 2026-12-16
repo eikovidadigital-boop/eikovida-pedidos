@@ -563,10 +563,27 @@ function baixarArquivo(blob, nome) {
   a.href = u; a.download = nome; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(u), 60000);
 }
+// logotipo da Eiko Vida para o DANFE: reduzido e sobre fundo branco (PDF leve)
+let logoDanfeCache = null;
+async function logoDanfe() {
+  if (logoDanfeCache) return logoDanfeCache;
+  if (typeof carregarLogo !== "function") return null;
+  const lg = await carregarLogo(typeof REP_PADRAO !== "undefined" ? REP_PADRAO : "EIKO VIDA");
+  if (!lg || !lg.data) return null;
+  const img = await new Promise((ok) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ok(null); i.src = lg.data; });
+  if (!img) return null;
+  const k = Math.min(1, 360 / Math.max(img.naturalWidth, img.naturalHeight));
+  const cv = document.createElement("canvas");
+  cv.width = Math.round(img.naturalWidth * k); cv.height = Math.round(img.naturalHeight * k);
+  const cx = cv.getContext("2d"); cx.fillStyle = "#fff"; cx.fillRect(0, 0, cv.width, cv.height); cx.drawImage(img, 0, 0, cv.width, cv.height);
+  logoDanfeCache = { data: cv.toDataURL("image/jpeg", 0.9), w: cv.width, h: cv.height, tipo: "JPEG" };
+  return logoDanfeCache;
+}
 async function danfeBlob(id) {
   const { xml, n } = await xmlDaNota(id, "xml");
   if (typeof gerarDanfe !== "function") throw new Error("Gerador de DANFE não carregado");
-  const pdf = gerarDanfe(xml, { cancelada: n.status === "cancelado" });
+  let logo = null; try { logo = await logoDanfe(); } catch (_) {}
+  const pdf = gerarDanfe(xml, { cancelada: n.status === "cancelado", logo });
   return { blob: pdf.output("blob"), nome: "DANFE-" + n.numero + ".pdf", xml, n };
 }
 async function baixarDanfe(id) {

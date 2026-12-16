@@ -96,13 +96,21 @@ function gerarDanfe(xml, opcoes) {
       pdf.text("Nº " + nNF, M + 180, y + 10, { align: "center" }); pdf.text("SÉRIE " + String(n.ide.serie).padStart(3, "0"), M + 180, y + 14, { align: "center" });
       y += 18; pdf.setLineDashPattern([1, 1], 0); pdf.line(M, y - 1, M + W, y - 1); pdf.setLineDashPattern([], 0);
     }
-    // emitente
+    // emitente (com logotipo a esquerda, se houver)
     pdf.rect(M, y, 80, 32);
-    pdf.setFont("helvetica", "bold"); pdf.setFontSize(9);
-    pdf.text(pdf.splitTextToSize(n.emit.xNome, 76), M + 40, y + 6, { align: "center" });
-    pdf.setFont("helvetica", "normal"); pdf.setFontSize(7);
-    const end = [n.emit.xLgr + ", " + n.emit.nro + (n.emit.xCpl ? " " + n.emit.xCpl : ""), n.emit.xBairro + " - " + fcep(n.emit.CEP), n.emit.xMun + " - " + n.emit.UF + (n.emit.fone ? "  Fone: " + n.emit.fone : "")];
-    pdf.text(end, M + 40, y + 17, { align: "center" });
+    const lg = op.logo && op.logo.data ? op.logo : null;
+    let cx = M + 40, lt = 76;
+    if (lg) {
+      const caixaL = 27, esc = Math.min((caixaL - 2) / lg.w, (32 - 4) / lg.h), iw = lg.w * esc, ih = lg.h * esc;
+      try { pdf.addImage(lg.data, lg.tipo || "PNG", M + 1 + (caixaL - iw) / 2, y + (32 - ih) / 2, iw, ih); cx = M + 28 + 25.5; lt = 50; } catch (_) {}
+    }
+    pdf.setFont("helvetica", "bold"); pdf.setFontSize(lg ? 8 : 9);
+    const nomeL = pdf.splitTextToSize(n.emit.xNome, lt).slice(0, 3);
+    pdf.text(nomeL, cx, y + 6, { align: "center" });
+    pdf.setFont("helvetica", "normal"); pdf.setFontSize(lg ? 6.5 : 7);
+    const end = [n.emit.xLgr + ", " + n.emit.nro + (n.emit.xCpl ? " " + n.emit.xCpl : ""), n.emit.xBairro + " - " + fcep(n.emit.CEP), n.emit.xMun + " - " + n.emit.UF, n.emit.fone ? "Fone: " + n.emit.fone : ""].filter(Boolean)
+      .flatMap((l) => pdf.splitTextToSize(l, lt));
+    pdf.text(end, cx, y + 8 + nomeL.length * 3.6, { align: "center" });
     // DANFE
     pdf.rect(M + 80, y, 34, 32);
     pdf.setFont("helvetica", "bold"); pdf.setFontSize(12); pdf.text("DANFE", M + 97, y + 5, { align: "center" });
