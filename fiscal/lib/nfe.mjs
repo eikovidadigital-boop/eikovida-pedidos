@@ -221,20 +221,41 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
   if (Array.isArray(nota.duplicatas) && nota.duplicatas.length) {
     const dups = nota.duplicatas.slice(0, 120);
     const soma = Number(dec(dups.reduce((s, d) => s + Number(d.valor || 0), 0), 2));
-    if (Math.abs(soma - vNF) > 0.009) throw falha("Soma das duplicatas diferente do total da nota");
+    // com uma forma so, as duplicatas cobrem a nota toda; com o pagamento dividido
+    // (ex.: parte no Pix, parte no boleto) cobrem so a parte a prazo. A fatura (vLiq)
+    // e sempre a soma das duplicatas (regra 851 da SEFAZ).
+    const umaForma = !Array.isArray(nota.formas_pagamento) || nota.formas_pagamento.length <= 1;
+    if (umaForma ? Math.abs(soma - vNF) > 0.009 : !(soma > 0) || soma - vNF > 0.009) throw falha("Soma das duplicatas diferente do total da nota");
     cobr = g("cobr",
-      g("fat", t("nFat", limpo(nota.numero_fatura || numero, 60)) + t("vOrig", dec(vNF, 2)) + t("vDesc", z) + t("vLiq", dec(vNF, 2))) +
+      g("fat", t("nFat", limpo(nota.numero_fatura || numero, 60)) + t("vOrig", dec(soma, 2)) + t("vDesc", z) + t("vLiq", dec(soma, 2))) +
       dups.map((d, k) => g("dup", t("nDup", String(k + 1).padStart(3, "0")) + t("dVenc", d.data_vencimento) + t("vDup", dec(d.valor, 2)))).join(""));
   }
 
   const fps = Array.isArray(nota.formas_pagamento) && nota.formas_pagamento.length ? nota.formas_pagamento : [{ forma_pagamento: "99", descricao_pagamento: "Outros" }];
-  const pag = g("pag", fps.slice(0, 1).map((p) => {
-    const tp = String(p.forma_pagamento || "99").padStart(2, "0");
+  // uma forma: paga a nota toda (como sempre foi). Varias formas: cada uma com o seu
+  // valor; a soma tem de fechar com o total (rejeicao 865 se faltar). Passar do total
+  // so com dinheiro na conta, e a diferenca vira troco (vTroco).
+  if (fps.length > 100) throw falha("No máximo 100 formas de pagamento por nota");
+  const tpDe = (p) => String(p.forma_pagamento || "99").padStart(2, "0");
+  const valores = fps.length === 1 ? [vNF] : fps.map((p) => Number(dec(p.valor_pagamento, 2)));
+  let vTroco = 0;
+  if (fps.length > 1) {
+    if (valores.some((v) => !(v > 0))) throw falha("Forma de pagamento sem valor: informe quanto foi pago em cada forma");
+    const somaPag = r2(valores.reduce((s, v) => s + v, 0));
+    const brl = (v) => "R$ " + dec(v, 2).replace(".", ",");
+    if (somaPag < vNF - 0.001) throw falha("As formas de pagamento somam " + brl(somaPag) + ", menos que o total da nota (" + brl(vNF) + ")");
+    if (somaPag > vNF + 0.001) {
+      if (!fps.some((p) => tpDe(p) === "01")) throw falha("As formas de pagamento somam " + brl(somaPag) + ", mais que o total da nota (" + brl(vNF) + "). Só pagamento em dinheiro pode ter troco.");
+      vTroco = r2(somaPag - vNF);
+    }
+  }
+  const pag = g("pag", fps.map((p, k) => {
+    const tp = tpDe(p);
     return g("detPag",
       t("indPag", p.indicador_pagamento !== undefined ? String(p.indicador_pagamento) : "") + t("tPag", tp) +
-      (tp === "99" ? t("xPag", limpo(p.descricao_pagamento || "Outros", 60)) : "") + t("vPag", dec(vNF, 2)) +
+      (tp === "99" ? t("xPag", limpo(p.descricao_pagamento || "Outros", 60)) : "") + t("vPag", dec(valores[k], 2)) +
       (["03", "04", "17", "18"].includes(tp) ? g("card", t("tpIntegra", "2")) : ""));
-  }).join(""));
+  }).join("") + (vTroco > 0 ? t("vTroco", dec(vTroco, 2)) : ""));
 
   const infAdic = nota.informacoes_adicionais_contribuinte ? g("infAdic", t("infCpl", limpo(nota.informacoes_adicionais_contribuinte, 5000))) : "";
 

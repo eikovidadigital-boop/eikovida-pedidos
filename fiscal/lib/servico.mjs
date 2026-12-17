@@ -226,6 +226,10 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     const [c, em] = [await cert(), await emitente()];
     if (limparCnpj(c.cnpj).slice(0, 8) !== limparCnpj(em.cnpj).slice(0, 8)) throw erroUsuario("Certificado não pertence à empresa emitente");
     if (resumoCert(c).vencido) throw erroUsuario("Certificado digital vencido. Envie o certificado novo.");
+    // confere a nota inteira ANTES de reservar numero: um erro de dados (pagamento que nao
+    // fecha, CNPJ invalido, item sem NCM...) nao pode gastar numero, senao fica um buraco
+    // na numeracao que precisaria ser inutilizado
+    montarNFe({ nota, emitente: em, ambiente: amb, serie: 1, numero: 1, quando: agora() });
     // espera pela trava so o que cabe no tempo da funcao
     const esperaTrava = Math.max(0, Math.min(15000, resta() - MINIMO_ENVIO - 1500));
     return comTrava(arm, "emissao-" + amb, async () => {

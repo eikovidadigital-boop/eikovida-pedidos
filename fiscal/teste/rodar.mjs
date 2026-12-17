@@ -311,6 +311,34 @@ srv.listen(0, async () => {
       const xInu = fs.readFileSync(path.join(saida, "inutilizacao.xml"), "utf8");
       ok(inuE && /Id="ID25\d\d12ABC34501DE3555001000000020000000020"/.test(xInu) && xInu.includes("<CNPJ>12ABC34501DE35</CNPJ>"), "inutilizacao sai com CNPJ com letras");
     } else console.log("pulado - empresa com CNPJ com letras (falta teste-letras.pfx na pasta dos certificados)");
+
+    // varias formas de pagamento na mesma nota (ex.: parte no Pix, parte no boleto)
+    const armF = await copiar(arm);
+    const svcF = criarServico({ arm: armF, env, sefazBase: "https://localhost:" + porta, caExtra: [fs.readFileSync(path.join(dirCert, "ca.pem"), "utf8")] });
+    const vNF = Number(rL.valor);
+    ok(vNF > 1, "total da nota de exemplo: " + vNF);
+    const umaEnv = fs.readFileSync(path.join(saida, "enviada-" + rL.numero + ".xml"), "utf8");
+    ok((umaEnv.match(/<detPag>/g) || []).length === 1 && umaEnv.includes("<vPag>" + vNF.toFixed(2) + "</vPag>"), "uma forma so: continua igual (um pagamento com o total da nota)");
+    const parte = Math.round(vNF * 40) / 100, resto = Math.round((vNF - parte) * 100) / 100;
+    const notaF = { ...nota, formas_pagamento: [
+      { indicador_pagamento: "0", forma_pagamento: "20", valor_pagamento: parte },
+      { indicador_pagamento: "1", forma_pagamento: "15", valor_pagamento: resto }],
+      duplicatas: [{ numero: "001", data_vencimento: "2027-01-20", valor: Math.round(resto * 50) / 100 }, { numero: "002", data_vencimento: "2027-02-20", valor: Math.round((resto - Math.round(resto * 50) / 100) * 100) / 100 }], numero_fatura: "77" };
+    const rF = await svcF.emitir({ ref: "ped-Nforma-1", nota: notaF });
+    const envF = fs.readFileSync(path.join(saida, "enviada-" + rF.numero + ".xml"), "utf8");
+    ok(rF.status === "autorizado" && (envF.match(/<detPag>/g) || []).length === 2 && envF.includes("<tPag>20</tPag><vPag>" + parte.toFixed(2) + "</vPag>") && envF.includes("<tPag>15</tPag><vPag>" + resto.toFixed(2) + "</vPag>"),
+      "Pix " + parte.toFixed(2) + " + boleto " + resto.toFixed(2) + ": nota autorizada com as duas formas e o valor de cada uma");
+    ok(envF.includes("<vLiq>" + resto.toFixed(2) + "</vLiq>") && !envF.includes("<vTroco>"), "boleto do pagamento dividido: fatura e duplicatas so da parte a prazo");
+    const proxAntes = (await armF.getJSON("numeracao")).homologacao.proximo;
+    erro = "";
+    try { await svcF.emitir({ ref: "ped-Nforma-2", nota: { ...notaF, duplicatas: undefined, formas_pagamento: [{ forma_pagamento: "20", valor_pagamento: parte }, { forma_pagamento: "03", valor_pagamento: 1 }] } }); } catch (e) { erro = e.message; }
+    ok(/somam R\$ [\d,]+, menos que o total/.test(erro) && (await armF.getJSON("numeracao")).homologacao.proximo === proxAntes, "pagamento que nao fecha o total: recusa antes de gastar numero (" + erro + ")");
+    erro = "";
+    try { await svcF.emitir({ ref: "ped-Nforma-3", nota: { ...notaF, duplicatas: undefined, formas_pagamento: [{ forma_pagamento: "20", valor_pagamento: vNF }, { forma_pagamento: "03", valor_pagamento: 10 }] } }); } catch (e) { erro = e.message; }
+    ok(/mais que o total/.test(erro), "pagamento acima do total sem dinheiro: recusa");
+    const rT3 = await svcF.emitir({ ref: "ped-Nforma-4", nota: { ...notaF, duplicatas: undefined, formas_pagamento: [{ indicador_pagamento: "0", forma_pagamento: "01", valor_pagamento: 50 }, { indicador_pagamento: "0", forma_pagamento: "20", valor_pagamento: Math.round((vNF - 40) * 100) / 100 }] } });
+    const envT = fs.readFileSync(path.join(saida, "enviada-" + rT3.numero + ".xml"), "utf8");
+    ok(rT3.status === "autorizado" && envT.includes("<vTroco>10.00</vTroco>"), "dinheiro a mais: sai com troco de R$ 10,00");
   } catch (e) {
     console.error("ERRO", e);
     process.exitCode = 1;
