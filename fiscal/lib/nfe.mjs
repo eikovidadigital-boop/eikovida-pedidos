@@ -2,6 +2,7 @@
 import { t, g, limpo, dec, decVar } from "./xml.mjs";
 import { assinar, NS_NFE } from "./assinatura.mjs";
 import { randomInt } from "node:crypto";
+import { limparCnpj, cnpjValido, mod11 } from "./cnpj.mjs";
 
 export const CUF = { RO: 11, AC: 12, AM: 13, RR: 14, PA: 15, AP: 16, TO: 17, MA: 21, PI: 22, CE: 23, RN: 24, PB: 25, PE: 26, AL: 27, SE: 28, BA: 29, MG: 31, ES: 32, RJ: 33, SP: 35, PR: 41, SC: 42, RS: 43, MS: 50, MT: 51, GO: 52, DF: 53 };
 const FUSO = { AC: "-05:00", AM: "-04:00", RO: "-04:00", RR: "-04:00", MT: "-04:00", MS: "-04:00" };
@@ -14,15 +15,12 @@ export function dataHora(uf, quando = new Date()) {
   return new Date(quando.getTime() + min * 60000).toISOString().slice(0, 19) + fuso;
 }
 
-export function dvChave(c43) {
-  let s = 0, p = 2;
-  for (let i = c43.length - 1; i >= 0; i--) { s += +c43[i] * p; p = p === 9 ? 2 : p + 1; }
-  const r = s % 11;
-  return r < 2 ? 0 : 11 - r;
-}
+// DV da chave: modulo 11 com cada caractere valendo ASCII - 48 (NT 2026.004),
+// igual ao calculo antigo quando a chave so tem numeros
+export const dvChave = (c43) => mod11(String(c43));
 export function montarChave({ uf, quando, cnpj, serie, numero, tpEmis = 1, cNF }) {
   const aamm = dataHora(uf, quando).slice(2, 4) + dataHora(uf, quando).slice(5, 7);
-  const base = String(CUF[uf]) + aamm + so(cnpj).padStart(14, "0") + "55" + String(serie).padStart(3, "0") + String(numero).padStart(9, "0") + String(tpEmis) + String(cNF).padStart(8, "0");
+  const base = String(CUF[uf]) + aamm + limparCnpj(cnpj).padStart(14, "0") + "55" + String(serie).padStart(3, "0") + String(numero).padStart(9, "0") + String(tpEmis) + String(cNF).padStart(8, "0");
   return base + dvChave(base);
 }
 export function cNFAleatorio(numero) {
@@ -103,7 +101,7 @@ function ibsCbs(it, base) {
 // nota = objeto montado pelo app (mesmos nomes de campo do nfe.js)
 // responsavel tecnico: o informado no cadastro ou, em branco, a propria empresa emitente
 export function respTecnico(em) {
-  const cnpj = so(em.rtCnpj).length === 14 ? so(em.rtCnpj) : so(em.cnpj);
+  const cnpj = cnpjValido(em.rtCnpj) ? limparCnpj(em.rtCnpj) : limparCnpj(em.cnpj);
   const contato = limpo(em.rtContato || em.razao || "", 60);
   const email = String(em.rtEmail || em.email || "").trim().slice(0, 60);
   let fone = so(em.rtFone || em.fone);
@@ -117,7 +115,8 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
   const em = emitente || {};
   const uf = String(em.uf || "").toUpperCase();
   if (!CUF[uf]) throw falha("UF da empresa não configurada");
-  if (so(em.cnpj).length !== 14) throw falha("CNPJ da empresa não configurado");
+  if (limparCnpj(em.cnpj).length !== 14) throw falha("CNPJ da empresa não configurado");
+  if (!cnpjValido(em.cnpj)) throw falha("CNPJ da empresa inválido: " + em.cnpj);
   if (so(em.cMun).length !== 7) throw falha("Código IBGE do município da empresa não configurado");
   if (!so(em.ie)) throw falha("Inscrição estadual da empresa não configurada");
   const crt = String(em.crt || "1");
@@ -144,12 +143,14 @@ export function montarNFe({ nota, emitente, ambiente, serie, numero, quando = ne
     t("procEmi", "0") + t("verProc", "EikoVida-1.0");
 
   const emit =
-    t("CNPJ", so(em.cnpj)) + t("xNome", limpo(em.razao, 60)) + t("xFant", limpo(em.fantasia, 60)) +
+    t("CNPJ", limparCnpj(em.cnpj)) + t("xNome", limpo(em.razao, 60)) + t("xFant", limpo(em.fantasia, 60)) +
     endereco("enderEmit", { ...em, xMun: em.xMun }, so(em.fone).length >= 6 ? so(em.fone).slice(0, 14) : "") +
     t("IE", so(em.ie)) + t("CRT", String(em.crt || "1"));
 
-  const docDest = so(nota.cnpj_destinatario) ? t("CNPJ", so(nota.cnpj_destinatario)) : t("CPF", so(nota.cpf_destinatario));
-  if (!so(nota.cnpj_destinatario) && !so(nota.cpf_destinatario)) throw falha("Cliente sem CNPJ/CPF");
+  const cnpjDest = limparCnpj(nota.cnpj_destinatario), cpfDest = so(nota.cpf_destinatario);
+  if (!cnpjDest && !cpfDest) throw falha("Cliente sem CNPJ/CPF");
+  if (cnpjDest && !cnpjValido(cnpjDest)) throw falha("CNPJ do cliente inválido: " + nota.cnpj_destinatario);
+  const docDest = cnpjDest ? t("CNPJ", cnpjDest) : t("CPF", cpfDest);
   const indIE = Number(nota.indicador_inscricao_estadual_destinatario || 9);
   const dest =
     docDest + t("xNome", tpAmb === 2 ? NOME_HOMOLOG : limpo(nota.nome_destinatario, 60)) +
@@ -258,7 +259,7 @@ export function montarEvento({ chave, cnpj, ambiente, tipo, seq = 1, protocolo, 
     ? g("detEvento", t("descEvento", "Cancelamento") + t("nProt", protocolo) + t("xJust", limpo(texto, 255)), { versao: "1.00" })
     : g("detEvento", t("descEvento", "Carta de Correcao") + t("xCorrecao", limpo(texto, 1000)) + t("xCondUso", COND_USO), { versao: "1.00" });
   const infEvento = '<infEvento Id="' + id + '">' +
-    t("cOrgao", chave.slice(0, 2)) + t("tpAmb", ambiente === "producao" ? 1 : 2) + t("CNPJ", so(cnpj)) + t("chNFe", chave) +
+    t("cOrgao", chave.slice(0, 2)) + t("tpAmb", ambiente === "producao" ? 1 : 2) + t("CNPJ", limparCnpj(cnpj)) + t("chNFe", chave) +
     t("dhEvento", dataHora(uf, quando)) + t("tpEvento", tpEvento) + t("nSeqEvento", String(seq)) + t("verEvento", "1.00") + det + "</infEvento>";
   return { infEvento, id, tpEvento };
 }
@@ -269,9 +270,9 @@ export function eventoAssinado(ev, cert) {
 // ---------- inutilizacao de numeracao ----------
 export function montarInutilizacao({ uf, cnpj, ambiente, serie, ini, fim, justificativa, quando = new Date() }) {
   const ano = dataHora(uf, quando).slice(2, 4);
-  const id = "ID" + CUF[uf] + ano + so(cnpj) + "55" + String(serie).padStart(3, "0") + String(ini).padStart(9, "0") + String(fim).padStart(9, "0");
+  const id = "ID" + CUF[uf] + ano + limparCnpj(cnpj) + "55" + String(serie).padStart(3, "0") + String(ini).padStart(9, "0") + String(fim).padStart(9, "0");
   const infInut = '<infInut Id="' + id + '">' + t("tpAmb", ambiente === "producao" ? 1 : 2) + t("xServ", "INUTILIZAR") + t("cUF", CUF[uf]) +
-    t("ano", ano) + t("CNPJ", so(cnpj)) + t("mod", "55") + t("serie", String(Number(serie))) + t("nNFIni", String(Number(ini))) +
+    t("ano", ano) + t("CNPJ", limparCnpj(cnpj)) + t("mod", "55") + t("serie", String(Number(serie))) + t("nNFIni", String(Number(ini))) +
     t("nNFFin", String(Number(fim))) + t("xJust", limpo(justificativa, 255)) + "</infInut>";
   return { infInut, id };
 }

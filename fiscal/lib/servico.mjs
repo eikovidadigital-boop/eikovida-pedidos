@@ -5,6 +5,7 @@ import { chamar, urlServico, msgAutorizacao, msgConsulta, msgStatus, msgEvento, 
 import { comTrava } from "./armazem.mjs";
 import { tag, bloco } from "./xml.mjs";
 import { zipSync, strToU8 } from "fflate";
+import { limparCnpj, limparDoc, cnpjValido } from "./cnpj.mjs";
 
 const so = (v) => String(v == null ? "" : v).replace(/\D/g, "");
 const AUTORIZADA = ["100", "150"];
@@ -105,9 +106,9 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     const c = lerPfx(pfxBase64, senha);
     const resumo = resumoCert(c);
     if (resumo.vencido) throw erroUsuario("Este certificado venceu em " + new Date(c.validoAte).toLocaleDateString("pt-BR"));
-    if (so(c.cnpj).length !== 14) throw erroUsuario("Este não é um certificado de empresa (e-CNPJ). A NF-e precisa do e-CNPJ A1 da empresa emitente.");
+    if (limparCnpj(c.cnpj).length !== 14) throw erroUsuario("Este não é um certificado de empresa (e-CNPJ). A NF-e precisa do e-CNPJ A1 da empresa emitente.");
     const e = await arm.getJSON("config/emitente");
-    if (e && so(e.cnpj) && so(e.cnpj).slice(0, 8) !== c.cnpj.slice(0, 8)) throw erroUsuario("O certificado é do CNPJ " + c.cnpj + ", diferente da empresa configurada (" + e.cnpj + ")");
+    if (e && limparCnpj(e.cnpj) && limparCnpj(e.cnpj).slice(0, 8) !== limparCnpj(c.cnpj).slice(0, 8)) throw erroUsuario("O certificado é do CNPJ " + c.cnpj + ", diferente da empresa configurada (" + e.cnpj + ")");
     const guardar = { pfx: pfxBase64, senha: String(senha || "") };
     // com NFE_COFRE no servidor de producao: cofre v2 (chave propria); senao, o formato antigo
     await arm.setJSON("cofre/certificado", podeMigrar() ? cifrar(guardar, chaveCofre(), 2) : cifrar(guardar, env.NFE_CHAVE, 1));
@@ -118,16 +119,16 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
   // ---------- emitente ----------
   async function salvarEmitente(d) {
     const e = {
-      cnpj: so(d.cnpj), razao: String(d.razao || "").trim(), fantasia: String(d.fantasia || "").trim(), ie: so(d.ie),
+      cnpj: limparCnpj(d.cnpj), razao: String(d.razao || "").trim(), fantasia: String(d.fantasia || "").trim(), ie: so(d.ie),
       crt: String(d.crt || "1"), logradouro: String(d.logradouro || "").trim(), numero: String(d.numero || "").trim() || "S/N",
       complemento: String(d.complemento || "").trim(), bairro: String(d.bairro || "").trim(), cMun: so(d.cMun),
       xMun: String(d.xMun || "").trim(), uf: String(d.uf || "").toUpperCase(), cep: so(d.cep), fone: so(d.fone),
       email: String(d.email || "").trim().slice(0, 60),
-      rtCnpj: so(d.rtCnpj), rtContato: String(d.rtContato || "").trim().slice(0, 60),
+      rtCnpj: limparCnpj(d.rtCnpj), rtContato: String(d.rtContato || "").trim().slice(0, 60),
       rtEmail: String(d.rtEmail || "").trim().slice(0, 60), rtFone: so(d.rtFone),
     };
     const faltam = [];
-    if (e.cnpj.length !== 14) faltam.push("CNPJ");
+    if (!cnpjValido(e.cnpj)) faltam.push(e.cnpj ? "CNPJ válido (confira os números e letras)" : "CNPJ");
     if (!e.razao) faltam.push("razão social");
     if (!e.ie) faltam.push("inscrição estadual");
     if (!e.logradouro) faltam.push("rua");
@@ -139,10 +140,10 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     if (!["1", "2", "3"].includes(e.crt)) faltam.push("regime");
     if (!/^\S+@\S+\.\S+$/.test(e.email)) faltam.push("e-mail");
     if (e.fone.length < 10) faltam.push("telefone com DDD");
-    if (e.rtCnpj && e.rtCnpj.length !== 14) faltam.push("CNPJ do responsável técnico (14 dígitos ou em branco)");
+    if (e.rtCnpj && !cnpjValido(e.rtCnpj)) faltam.push("CNPJ do responsável técnico (válido ou em branco)");
     if (e.rtEmail && !/^\S+@\S+\.\S+$/.test(e.rtEmail)) faltam.push("e-mail do responsável técnico");
     if (faltam.length) throw erroUsuario("Falta: " + faltam.join(", "));
-    try { const c = await cert(); if (c.cnpj.slice(0, 8) !== e.cnpj.slice(0, 8)) throw erroUsuario("CNPJ diferente do certificado (" + c.cnpj + ")"); }
+    try { const c = await cert(); if (limparCnpj(c.cnpj).slice(0, 8) !== e.cnpj.slice(0, 8)) throw erroUsuario("CNPJ diferente do certificado (" + c.cnpj + ")"); }
     catch (x) { if (x.usuario && /diferente/.test(x.message)) throw x; }
     e.atualizadoEm = agora().toISOString();
     await arm.setJSON("config/emitente", e);
@@ -223,7 +224,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     const amb = await ambienteAtual();
     const ref = prefixo(amb) + "-" + base;
     const [c, em] = [await cert(), await emitente()];
-    if (c.cnpj.slice(0, 8) !== so(em.cnpj).slice(0, 8)) throw erroUsuario("Certificado não pertence à empresa emitente");
+    if (limparCnpj(c.cnpj).slice(0, 8) !== limparCnpj(em.cnpj).slice(0, 8)) throw erroUsuario("Certificado não pertence à empresa emitente");
     if (resumoCert(c).vencido) throw erroUsuario("Certificado digital vencido. Envie o certificado novo.");
     // espera pela trava so o que cabe no tempo da funcao
     const esperaTrava = Math.max(0, Math.min(15000, resta() - MINIMO_ENVIO - 1500));
@@ -250,7 +251,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
         // mesma referencia + mesmo numero no mesmo mes => mesma chave (reenvio nunca duplica nota)
         rec.cNF = xml.cNF; rec.chave = xml.chave; rec.dhEmi = xml.dhEmi; rec.valor = xml.vNF;
         rec.cliente = String(nota.nome_destinatario || "").slice(0, 60);
-        rec.doc = so(nota.cnpj_destinatario || nota.cpf_destinatario);
+        rec.doc = limparDoc(nota.cnpj_destinatario || nota.cpf_destinatario);
         rec.status = "enviando"; rec.tentativas = (rec.tentativas || 0) + 1;
         const assinada = nfeAssinada(xml, c);
         await arm.setText("xml/" + amb + "/" + rec.chave + "-assinada.xml", assinada);
@@ -451,8 +452,8 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
 
   // ---------- consulta cadastro (IE do cliente na SEFAZ) ----------
   async function cadastro({ uf, doc }) {
-    uf = String(uf || "").toUpperCase(); doc = so(doc);
-    if (![11, 14].includes(doc.length)) throw erroUsuario("Informe CNPJ ou CPF completo");
+    uf = String(uf || "").toUpperCase(); doc = limparDoc(doc);
+    if (!(doc.length === 14 && cnpjValido(doc)) && !/^\d{11}$/.test(doc)) throw erroUsuario("Informe CNPJ ou CPF completo");
     const u = urlCadastro(uf, sefazBase);
     if (!u) return { disponivel: false, uf, mensagem: "A SEFAZ de " + (uf || "?") + " não oferece consulta de inscrição estadual por sistema. Confira no Sintegra." };
     const c = await cert();

@@ -31,7 +31,7 @@ const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: 
     const env = (x) => '<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><nfeResultMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/X">' + x + "</nfeResultMsg></soap:Body></soap:Envelope>";
     let r = "";
     if (servico === "aut") {
-      const chave = /Id="NFe(\d{44})"/.exec(b)[1];
+      const chave = /Id="NFe([0-9A-Z]{44})"/.exec(b)[1];
       const nNF = Number(tag(b, "nNF"));
       fs.writeFileSync(path.join(saida, "enviada-" + nNF + ".xml"), b.replace(/^[\s\S]*?<enviNFe/, "<enviNFe").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
       const cStat = nNF === numeroBling || numerosBling.has(nNF) ? "539" : nNF === numeroInutilizado ? "206" : nNF === numeroDenegado ? "302" : "100";
@@ -265,6 +265,52 @@ srv.listen(0, async () => {
     try { await svcT.emitir({ ref: "ped-Ntrava-1", nota, limite: Date.now() + 6000 }); } catch (e) { erro = e.message; }
     ok(/Outra nota/.test(erro) && Date.now() - t0 < 6000, "outra nota em andamento: avisa sem estourar o tempo (" + (Date.now() - t0) + " ms)");
     await armT.del("trava/emissao-homologacao");
+
+    // CNPJ alfanumerico (NT 2026.004): cliente e empresa com letras no CNPJ
+    const { cnpjValido, mod11 } = await import("../lib/cnpj.mjs");
+    const { dvChave } = await import("../lib/nfe.mjs");
+    ok(cnpjValido("12.ABC.345/01DE-35") && !cnpjValido("12ABC34501DE36") && cnpjValido("11.444.777/0001-61") && !cnpjValido("11444777000162"),
+      "valida CNPJ com letras (exemplo da Receita 12.ABC.345/01DE-35) e continua validando os so com numeros");
+    const dvAntigo = (c43) => { let s2 = 0, p2 = 2; for (let i = c43.length - 1; i >= 0; i--) { s2 += +c43[i] * p2; p2 = p2 === 9 ? 2 : p2 + 1; } const r2 = s2 % 11; return r2 < 2 ? 0 : 11 - r2; };
+    let igual = true;
+    for (let k = 0; k < 2000; k++) { let c43 = ""; for (let i = 0; i < 43; i++) c43 += Math.floor(Math.random() * 10); if (dvChave(c43) !== dvAntigo(c43)) igual = false; }
+    ok(igual, "digito da chave com so numeros continua igual ao calculo de antes (2000 chaves)");
+    const armL = await copiar(arm);
+    const svcL = criarServico({ arm: armL, env, sefazBase: "https://localhost:" + porta, caExtra: [fs.readFileSync(path.join(dirCert, "ca.pem"), "utf8")] });
+    const notaL = { ...nota, cnpj_destinatario: "12.ABC.345/01DE-35" };
+    const rL = await svcL.emitir({ ref: "ped-Nletra-1", nota: notaL });
+    const envL = fs.readFileSync(path.join(saida, "enviada-" + rL.numero + ".xml"), "utf8");
+    ok(rL.status === "autorizado" && /<dest><CNPJ>12ABC34501DE35<\/CNPJ>/.test(envL), "cliente com CNPJ com letras: nota autorizada e CNPJ vai com as letras no XML");
+    erro = "";
+    try { await svcL.emitir({ ref: "ped-Nletra-2", nota: { ...nota, cnpj_destinatario: "12ABC34501DE36" } }); } catch (e) { erro = e.message; }
+    ok(/CNPJ do cliente inválido/.test(erro), "CNPJ com letras e digito errado: recusa antes de gastar numero");
+    const cadL = await svcL.cadastro({ uf: "PE", doc: "12.ABC.345/01DE-35" });
+    ok(cadL.disponivel && /<CNPJ>12ABC34501DE35<\/CNPJ>/.test(fs.readFileSync(path.join(saida, "conscad.xml"), "utf8")), "consulta de inscricao estadual aceita CNPJ com letras");
+
+    // empresa emitente com CNPJ alfanumerico (certificado novo)
+    if (fs.existsSync(path.join(dirCert, "teste-letras.pfx"))) {
+      const armE = armazemMemoria();
+      const svcE = criarServico({ arm: armE, env, sefazBase: "https://localhost:" + porta, caExtra: [fs.readFileSync(path.join(dirCert, "ca.pem"), "utf8")] });
+      const cE = await svcE.salvarCertificado({ pfxBase64: ler("teste-letras.pfx").toString("base64"), senha: "senha123" });
+      ok(cE.cnpj === "12ABC34501DE35", "le o CNPJ com letras do certificado: " + cE.cnpj);
+      const dadosE = { cnpj: "12.ABC.345/01DE-35", razao: "EIKO LETRAS LTDA", ie: "16.123.456-7", crt: "1", logradouro: "Rua A", numero: "1", bairro: "Centro", cMun: "2507507", xMun: "João Pessoa", uf: "PB", cep: "58010-000", fone: "83999990000", email: "fiscal@eikovida.com" };
+      erro = "";
+      try { await svcE.salvarEmitente({ ...dadosE, cnpj: "12ABC34501DE36" }); } catch (e) { erro = e.message; }
+      ok(/CNPJ válido/.test(erro), "empresa com CNPJ de digito errado e recusada");
+      await svcE.salvarEmitente(dadosE);
+      await svcE.salvarNumeracao({ ambiente: "homologacao", serie: 1, proximo: 10 });
+      const rE = await svcE.emitir({ ref: "ped-Nemit-1", nota });
+      ok(rE.status === "autorizado" && /^[0-9]{6}12ABC34501DE35[0-9]{24}$/.test(rE.chave) && String(mod11(rE.chave.slice(0, 43))) === rE.chave[43],
+        "empresa com letras no CNPJ: chave de acesso com letras e digito certo (" + rE.chave + ")");
+      const envE = fs.readFileSync(path.join(saida, "enviada-" + rE.numero + ".xml"), "utf8");
+      ok(/<emit><CNPJ>12ABC34501DE35<\/CNPJ>/.test(envE) && envE.includes('Id="NFe' + rE.chave + '"'), "XML da empresa leva o CNPJ e a chave com letras");
+      const cnE = await svcE.cancelar({ ref: rE.ref, justificativa: "Pedido cancelado pelo cliente antes da saida" });
+      const evE = fs.readFileSync(path.join(saida, "evento-110111-1.xml"), "utf8");
+      ok(cnE.status === "cancelado" && evE.includes("<CNPJ>12ABC34501DE35</CNPJ><chNFe>" + rE.chave + "</chNFe>"), "cancelamento sai com CNPJ e chave com letras");
+      const inuE = await svcE.inutilizar({ serie: 1, ini: 20, fim: 20, justificativa: "Numero pulado por falha no sistema" });
+      const xInu = fs.readFileSync(path.join(saida, "inutilizacao.xml"), "utf8");
+      ok(inuE && /Id="ID25\d\d12ABC34501DE3555001000000020000000020"/.test(xInu) && xInu.includes("<CNPJ>12ABC34501DE35</CNPJ>"), "inutilizacao sai com CNPJ com letras");
+    } else console.log("pulado - empresa com CNPJ com letras (falta teste-letras.pfx na pasta dos certificados)");
   } catch (e) {
     console.error("ERRO", e);
     process.exitCode = 1;

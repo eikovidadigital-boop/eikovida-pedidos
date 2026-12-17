@@ -112,9 +112,14 @@ function cpfOk(c) {
   s = 0; for (let i = 0; i < 10; i++) s += +c[i] * (11 - i);
   d = (s * 10) % 11 % 10; return d === +c[10];
 }
+// CNPJ alfanumerico (Receita, a partir de jul/2026): 12 letras/numeros + 2 digitos.
+// Cada caractere vale o codigo ASCII menos 48 (A = 17); CNPJ so com numeros da o mesmo de sempre.
+function cnpjLimpo(c) { return String(c || "").toUpperCase().replace(/[^0-9A-Z]/g, ""); }
+// documento do cliente: CNPJ (com ou sem letras) ou CPF (so numeros)
+function docLimpo(c) { const x = cnpjLimpo(c); return /[A-Z]/.test(x) ? x : x.replace(/\D/g, ""); }
 function cnpjOk(c) {
-  c = soDig(c); if (c.length !== 14 || /^(\d)\1+$/.test(c)) return false;
-  const calc = (n) => { const p = n === 12 ? [5,4,3,2,9,8,7,6,5,4,3,2] : [6,5,4,3,2,9,8,7,6,5,4,3,2]; let s = 0; for (let i = 0; i < n; i++) s += +c[i] * p[i]; const r = s % 11; return r < 2 ? 0 : 11 - r; };
+  c = cnpjLimpo(c); if (!/^[0-9A-Z]{12}[0-9]{2}$/.test(c) || /^(.)\1+$/.test(c)) return false;
+  const calc = (n) => { let s = 0, p = 2; for (let i = n - 1; i >= 0; i--) { s += (c.charCodeAt(i) - 48) * p; p = p === 9 ? 2 : p + 1; } const r = s % 11; return r < 2 ? 0 : 11 - r; };
   return calc(12) === +c[12] && calc(13) === +c[13];
 }
 const cent = (v) => Math.round((Number(v) || 0) * 100 + 1e-7) / 100;
@@ -179,8 +184,8 @@ function montarNota(o) {
 
   // destinatario
   if (!cli.id) erros.push("Cliente sem cadastro no sistema — cadastre o cliente e vincule ao pedido");
-  const doc = soDig(cli.cnpj);
-  const ehCnpj = doc.length === 14, ehCpf = doc.length === 11;
+  const doc = docLimpo(cli.cnpj);
+  const ehCnpj = doc.length === 14, ehCpf = /^\d{11}$/.test(doc);
   if (!ehCnpj && !ehCpf) erros.push("Cliente sem CNPJ/CPF");
   else if (ehCnpj && !cnpjOk(doc)) erros.push("CNPJ do cliente inválido: " + cli.cnpj);
   else if (ehCpf && !cpfOk(doc)) erros.push("CPF do cliente inválido: " + cli.cnpj);
@@ -476,7 +481,7 @@ function desenharNFe(id) {
       <ul style="margin:6px 0 0 18px;padding:0;font-size:13px">${m.erros.map((x) => `<li style="margin:3px 0">${esc(x)}</li>`).join("")}</ul></div>`;
     const cli = m.cli || {};
     h += `<div class="row">${cli.id ? `<button class="btn btn-g btn-sm" style="flex:1" onclick="fecharNFe();abrirCadastroCliente('${cli.id}')">👤 Cadastro do cliente</button>` : ""}
-      ${cli.id && soDig(cli.cnpj).length === 14 ? `<button class="btn btn-o btn-sm" style="flex:1" onclick="completarClienteCnpj('${cli.id}','${id}')">🔍 Completar pelo CNPJ</button>` : ""}</div>
+      ${cli.id && docLimpo(cli.cnpj).length === 14 ? `<button class="btn btn-o btn-sm" style="flex:1" onclick="completarClienteCnpj('${cli.id}','${id}')">🔍 Completar pelo CNPJ</button>` : ""}</div>
       <button class="btn btn-g btn-sm" style="width:100%;margin-top:6px" onclick="fecharNFe();irPara('fiscal')">⚙️ Nota Fiscal: empresa, numeração, regras e NCM</button>`;
     el.innerHTML = h; return;
   }
@@ -489,8 +494,8 @@ function desenharNFe(id) {
       <div style="font-size:18px;font-weight:800;margin-top:6px">${brl(m.total)}</div>
       ${nota.duplicatas ? `<div style="font-size:12px;color:#555">${nota.duplicatas.length} duplicata(s): ${nota.duplicatas.map((d) => dataBr(d.data_vencimento + "T12:00:00")).join(", ")}</div>` : ""}
       ${n && n.numero && n.status === "rejeitada" ? `<div style="font-size:12px;color:#555;margin-top:4px">Sai com o nº ${esc(n.numero)} (série ${esc(n.serie)})</div>` : prox && prox.proximo ? `<div style="font-size:12px;color:#555;margin-top:4px">Próximo número: ${esc(prox.proximo)} (série ${esc(prox.serie)})</div>` : ""}</div>`;
-  if (soDig(nota.cnpj_destinatario).length === 14) {
-    const cc = cadCache[soDig(nota.cnpj_destinatario) + "-" + nota.uf_destinatario];
+  if (cnpjLimpo(nota.cnpj_destinatario).length === 14) {
+    const cc = cadCache[cnpjLimpo(nota.cnpj_destinatario) + "-" + nota.uf_destinatario];
     h += `<div class="card" id="nfeCadBox" style="font-size:13px">${cc ? htmlCadastro(cc.r, m.cli, nota) : `<button class="btn btn-g btn-sm" style="width:100%" onclick="conferirIeSefaz('${id}')">🔎 Conferir inscrição estadual do cliente na SEFAZ</button>`}</div>`;
   }
   if (m.avisos.length) h += `<div class="card" style="background:#fffbeb;border-color:#f59e0b"><b style="font-size:13px">Atenção</b><ul style="margin:6px 0 0 18px;padding:0;font-size:12px">${m.avisos.map((x) => `<li style="margin:3px 0">${esc(x)}</li>`).join("")}</ul></div>`;
@@ -523,9 +528,9 @@ function salvarNFePedido(id, d, amb) {
 const cadCache = {};
 let nfeAbertoId = null;
 async function cadastroSefaz(cnpj, uf) {
-  const k = soDig(cnpj) + "-" + uf, c = cadCache[k];
+  const k = cnpjLimpo(cnpj) + "-" + uf, c = cadCache[k];
   if (c && Date.now() - c.t < 3600000) return c.r;
-  const r = await nfeApi("cadastro?uf=" + encodeURIComponent(uf) + "&doc=" + soDig(cnpj));
+  const r = await nfeApi("cadastro?uf=" + encodeURIComponent(uf) + "&doc=" + cnpjLimpo(cnpj));
   if (r.disponivel) cadCache[k] = { t: Date.now(), r };
   return r;
 }
@@ -564,7 +569,7 @@ function usarIeSefaz(cliId, ie) {
 }
 // confere a IE antes de enviar: corrige cadastro (232) e evita nota denegada (302)
 async function checarIeAntes(o, m) {
-  const nota = m.nota || {}; const cnpj = soDig(nota.cnpj_destinatario);
+  const nota = m.nota || {}; const cnpj = cnpjLimpo(nota.cnpj_destinatario);
   if (cnpj.length !== 14) return true;
   let r; try { r = await cadastroSefaz(cnpj, nota.uf_destinatario); } catch (e) { return true; }
   if (!r || !r.disponivel || !r.lista || !r.lista.length) return true;
@@ -742,7 +747,7 @@ async function completarClienteCnpj(cliId, pedId) {
   const c = clientes.find((x) => x.id === cliId); if (!c) return;
   toast("Buscando CNPJ…");
   try {
-    const r = await fetch("https://brasilapi.com.br/api/cnpj/v1/" + soDig(c.cnpj));
+    const r = await fetch("https://brasilapi.com.br/api/cnpj/v1/" + cnpjLimpo(c.cnpj));
     if (!r.ok) throw new Error();
     const d = await r.json();
     const novo = {};
@@ -808,7 +813,7 @@ function viewFiscal() {
   const e = emitenteRascunho || st.emitente || {};
   const emitente = `<div class="card">
     <div style="font-weight:700;font-size:14px;margin-bottom:6px">🏢 Empresa emitente</div>
-    <div class="row"><input class="inp" id="emCnpjF" placeholder="CNPJ" value="${esc(e.cnpj || (ce && ce.cnpj) || soDig((typeof empresa !== "undefined" && empresa.cnpj) || ""))}" style="margin-top:0"/>
+    <div class="row"><input class="inp" id="emCnpjF" placeholder="CNPJ" value="${esc(e.cnpj || (ce && ce.cnpj) || cnpjLimpo((typeof empresa !== "undefined" && empresa.cnpj) || ""))}" style="margin-top:0"/>
     <button class="btn btn-o" onclick="buscarEmitenteCnpj()">🔍 Receita</button></div>
     <label class="lb" style="margin-top:8px;display:block">Razão social</label><input class="inp" id="emRazaoF" value="${esc(e.razao || "")}"/>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">Nome fantasia</label><input class="inp" id="emFantF" value="${esc(e.fantasia || "")}"/></div>
@@ -1036,7 +1041,7 @@ async function enviarCertificado() {
   if (!senha) { toast("Digite a senha do certificado no campo 2 (a que veio com o arquivo)"); if (campoSenha) campoSenha.focus(); return; }
   // o nome do arquivo costuma trazer o CNPJ: avisa se nao for o da empresa cadastrada no app
   const cnpjArq = (String(f.name).match(/\d{14}/) || [""])[0];
-  const cnpjEmp = soDig((typeof empresa !== "undefined" && empresa.cnpj) || (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.cnpj) || "");
+  const cnpjEmp = cnpjLimpo((typeof empresa !== "undefined" && empresa.cnpj) || (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.cnpj) || "");
   if (cnpjArq && cnpjEmp.length === 14 && cnpjArq.slice(0, 8) !== cnpjEmp.slice(0, 8) &&
     !confirm("Atenção: o nome do arquivo indica o CNPJ " + cnpjArq + ", diferente do CNPJ da empresa (" + cnpjEmp + ").\n\nA NF-e só sai com o certificado do MESMO CNPJ da empresa emitente. Enviar mesmo assim?")) return;
   try {
@@ -1047,8 +1052,8 @@ async function enviarCertificado() {
   } catch (e) { toast(e.message); }
 }
 async function buscarEmitenteCnpj() {
-  const cnpj = soDig(val("emCnpjF"));
-  if (cnpj.length !== 14) { toast("CNPJ deve ter 14 dígitos"); return; }
+  const cnpj = cnpjLimpo(val("emCnpjF"));
+  if (!cnpjOk(cnpj)) { toast("CNPJ inválido: confira os 14 números e letras"); return; }
   toast("Buscando CNPJ…");
   try {
     const r = await fetch("https://brasilapi.com.br/api/cnpj/v1/" + cnpj);
@@ -1068,10 +1073,10 @@ async function buscarEmitenteCnpj() {
 }
 async function salvarEmitenteFiscal() {
   const d = {
-    cnpj: soDig(val("emCnpjF")), razao: val("emRazaoF"), fantasia: val("emFantF"), ie: soDig(val("emIeF")), crt: val("emCrtF"),
+    cnpj: cnpjLimpo(val("emCnpjF")), razao: val("emRazaoF"), fantasia: val("emFantF"), ie: soDig(val("emIeF")), crt: val("emCrtF"),
     fone: soDig(val("emFoneF")), cep: soDig(val("emCepF")), numero: val("emNumF"), logradouro: val("emRuaF"), complemento: val("emComplF"),
     bairro: val("emBairroF"), xMun: val("emCidadeF"), uf: val("emUfF"), cMun: soDig(val("emIbgeF")),
-    email: val("emEmailF"), rtCnpj: soDig(val("emRtCnpjF")), rtContato: val("emRtContF"), rtEmail: val("emRtEmailF"), rtFone: soDig(val("emRtFoneF")),
+    email: val("emEmailF"), rtCnpj: cnpjLimpo(val("emRtCnpjF")), rtContato: val("emRtContF"), rtEmail: val("emRtEmailF"), rtFone: soDig(val("emRtFoneF")),
   };
   if (d.cMun.length !== 7 && d.xMun && d.uf) { try { d.cMun = await codigoIbge(d.xMun, d.uf); } catch (e) {} }
   try {

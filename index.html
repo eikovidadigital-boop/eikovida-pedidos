@@ -2816,7 +2816,7 @@ function confirmarImport(){
 }
 
 function chaveDup(c){
-  const cnpj=soDig(c.cnpj||"");
+  const cnpj=String(c.cnpj||"").toUpperCase().replace(/[^0-9A-Z]/g,""); // CNPJ pode ter letras (2026)
   if(cnpj.length>=11)return "d:"+cnpj;
   return "n:"+String(c.nome||"").toLowerCase().replace(/\s+/g," ").trim()+"|"+String(c.cidade||"").toLowerCase().trim();
 }
@@ -4986,8 +4986,8 @@ function salvarCli(){
 }
 function setV(id,v){const e=document.getElementById(id);if(e&&v)e.value=v;}
 async function buscarCNPJ(){
-  const cnpj=soDig(val("cCnpj"));
-  if(cnpj.length!==14){toast("CNPJ deve ter 14 dígitos");return;}
+  const cnpj=String(val("cCnpj")||"").toUpperCase().replace(/[^0-9A-Z]/g,""); // CNPJ pode ter letras (2026)
+  if(cnpj.length!==14){toast("CNPJ deve ter 14 caracteres (números e letras)");return;}
   toast("Buscando CNPJ…");
   try{
     const r=await fetch("https://brasilapi.com.br/api/cnpj/v1/"+cnpj);
@@ -5431,7 +5431,7 @@ if("serviceWorker" in navigator){window.addEventListener("load",()=>navigator.se
 
 tentarLogo();
 </script>
-<script src="danfe.js?v=2"></script>
-<script src="nfe.js?v=10"></script>
+<script src="danfe.js?v=3"></script>
+<script src="nfe.js?v=11"></script>
 </body>
 </html>
