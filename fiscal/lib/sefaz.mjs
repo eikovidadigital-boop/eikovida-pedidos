@@ -61,6 +61,10 @@ export function chamar({ url, servico, xml, cert, timeoutMs = 7000, caExtra }) {
   const corpo = soap(servico, xml);
   const u = new URL(url);
   return new Promise((ok, erro) => {
+    // limite TOTAL da chamada (o "timeout" do https so conta tempo parado; resposta pingada passaria dele)
+    const relogioTotal = setTimeout(() => req.destroy(Object.assign(new Error("A SEFAZ não respondeu a tempo"), { rede: true, timeout: true })), timeoutMs);
+    const fim = (f) => (v) => { clearTimeout(relogioTotal); f(v); };
+    ok = fim(ok); erro = fim(erro);
     const req = https.request({
       method: "POST", hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search,
       key: cert.chavePem, cert: cert.cadeiaPem || cert.certPem, ca: cas(caExtra),

@@ -85,7 +85,12 @@ async function nfeApi(caminho, opcoes) {
     return r;
   }
   let d = {};
-  try { d = await r.json(); } catch (e) { throw new Error("Resposta inválida do servidor fiscal (HTTP " + r.status + ")"); }
+  try { d = await r.json(); } catch (e) {
+    // o Netlify corta a funcao que passa de 10 s e devolve uma pagina de erro: a nota pode ter ido
+    if (o.lancarErro === false && r.status >= 500) return { ok: false, rede: true, erro: "O servidor fiscal demorou demais (HTTP " + r.status + "). Conferindo na SEFAZ…" };
+    throw new Error("Resposta inválida do servidor fiscal (HTTP " + r.status + ")");
+  }
+  if (r.status >= 502 && !d.ok) d.rede = true;
   if (r.status === 401) throw new Error("Senha da área fiscal incorreta");
   if (r.status === 503 && d.travado) throw new Error("Servidor fiscal travado: falta a variável NFE_CHAVE no Netlify");
   if (!d.ok && o.lancarErro !== false) throw new Error(d.erro || "Erro no servidor fiscal");
@@ -601,9 +606,15 @@ async function emitirNFe(id) {
   // grava antes de enviar: se o app fechar no meio, a consulta acha a nota pela referencia
   salvarNFePedido(id, { ref, tentativa, status: "enviando" }, amb);
   try {
-    const d = await nfeApi("emitir", { metodo: "POST", corpo: { ref: base, nota: m.nota }, lancarErro: false });
+    let d = await nfeApi("emitir", { metodo: "POST", corpo: { ref: base, nota: m.nota }, lancarErro: false });
+    // SEFAZ lenta e numeros ja usados fora: o servidor para antes dos 10 s e pede para continuar
+    for (let k = 0; k < 4 && d.ok && d.continuar; k++) {
+      if (b) b.textContent = "SEFAZ lenta, continuando…";
+      d = await nfeApi("emitir", { metodo: "POST", corpo: { ref: base, nota: m.nota }, lancarErro: false });
+    }
+    if (d.ok && d.continuar) d = { ...d, status: d.status === "pular" ? "rejeitada" : (d.status || "incerto"), xMotivo: "A SEFAZ está lenta. Toque em Emitir de novo daqui a pouco: continua do mesmo ponto, sem duplicar a nota." };
     if (!d.ok) {
-      if (d.rede) salvarNFePedido(id, { ref, status: "incerto", erro: d.erro }, amb);
+      if (d.rede) { salvarNFePedido(id, { ref, status: "incerto", erro: d.erro }, amb); nfeOcupado = false; await consultarNFe(id, true); return; }
       else salvarNFePedido(id, { ref, status: "rejeitada", erro: d.erro }, amb);
       toast(d.erro || "Não foi possível emitir");
     } else {
