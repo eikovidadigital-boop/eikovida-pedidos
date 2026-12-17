@@ -40,11 +40,11 @@ export function lerPfx(pfxBase64, senha) {
   const derFolha = forge.asn1.toDer(forge.pki.certificateToAsn1(folha)).getBytes();
   const cn = (folha.subject.getField("CN") || {}).value || "";
   let cnpj = "";
-  const m1 = /:(\d{14})\s*$/.exec(cn);
-  if (m1) cnpj = m1[1];
+  const m1 = /:([0-9A-Z]{12}\d{2})\s*$/i.exec(cn);
+  if (m1) cnpj = m1[1].toUpperCase();
   if (!cnpj) {
     // OID ICP-Brasil 2.16.76.1.3.3 = CNPJ da pessoa juridica
-    const m2 = /\x06\x05\x60\x4c\x01\x03\x03[\s\S]{2,10}?(\d{14})/.exec(derFolha);
+    const m2 = /\x06\x05\x60\x4c\x01\x03\x03[\s\S]{2,10}?([0-9A-Z]{12}\d{2})/.exec(derFolha);
     if (m2) cnpj = m2[1];
   }
   const outros = certs.filter((c) => c !== folha);

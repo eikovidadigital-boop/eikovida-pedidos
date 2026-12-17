@@ -112,9 +112,14 @@ function cpfOk(c) {
   s = 0; for (let i = 0; i < 10; i++) s += +c[i] * (11 - i);
   d = (s * 10) % 11 % 10; return d === +c[10];
 }
+// CNPJ alfanumerico (Receita, a partir de jul/2026): 12 letras/numeros + 2 digitos.
+// Cada caractere vale o codigo ASCII menos 48 (A = 17); CNPJ so com numeros da o mesmo de sempre.
+function cnpjLimpo(c) { return String(c || "").toUpperCase().replace(/[^0-9A-Z]/g, ""); }
+// documento do cliente: CNPJ (com ou sem letras) ou CPF (so numeros)
+function docLimpo(c) { const x = cnpjLimpo(c); return /[A-Z]/.test(x) ? x : x.replace(/\D/g, ""); }
 function cnpjOk(c) {
-  c = soDig(c); if (c.length !== 14 || /^(\d)\1+$/.test(c)) return false;
-  const calc = (n) => { const p = n === 12 ? [5,4,3,2,9,8,7,6,5,4,3,2] : [6,5,4,3,2,9,8,7,6,5,4,3,2]; let s = 0; for (let i = 0; i < n; i++) s += +c[i] * p[i]; const r = s % 11; return r < 2 ? 0 : 11 - r; };
+  c = cnpjLimpo(c); if (!/^[0-9A-Z]{12}[0-9]{2}$/.test(c) || /^(.)\1+$/.test(c)) return false;
+  const calc = (n) => { let s = 0, p = 2; for (let i = n - 1; i >= 0; i--) { s += (c.charCodeAt(i) - 48) * p; p = p === 9 ? 2 : p + 1; } const r = s % 11; return r < 2 ? 0 : 11 - r; };
   return calc(12) === +c[12] && calc(13) === +c[13];
 }
 const cent = (v) => Math.round((Number(v) || 0) * 100 + 1e-7) / 100;
@@ -135,6 +140,13 @@ function formaPagamento(o) {
   if (/boleto/i.test(f)) return { cod: "15" };
   if (/voucher/i.test(f)) return { cod: "99", desc: "Voucher" };
   return { cod: "99", desc: "A combinar" };
+}
+// formas da NF-e (tPag) que o painel deixa escolher ao dividir o pagamento
+const FORMAS_NFE = [["20", "Pix"], ["15", "Boleto"], ["03", "Cartão de crédito"], ["04", "Cartão de débito"], ["01", "Dinheiro"], ["02", "Cheque"], ["16", "Depósito bancário"], ["18", "Transferência"], ["99", "Outros"]];
+// pagamento dividido guardado no pedido (nfePag: [{cod, valor}]); vale com 2 formas ou mais
+function pagDividido(o) {
+  const l = Array.isArray(o && o.nfePag) ? o.nfePag.filter((x) => x && x.cod) : [];
+  return l.length >= 2 ? l.map((x) => ({ cod: String(x.cod).padStart(2, "0"), valor: cent(x.valor) })) : null;
 }
 function diasDaCondicao(cond) { return String(cond || "").split("/").map((x) => parseInt(x, 10)).filter((n) => !isNaN(n) && n >= 0 && n <= 365); }
 function dataMaisDias(n) { const d = new Date(); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); }
@@ -179,8 +191,8 @@ function montarNota(o) {
 
   // destinatario
   if (!cli.id) erros.push("Cliente sem cadastro no sistema — cadastre o cliente e vincule ao pedido");
-  const doc = soDig(cli.cnpj);
-  const ehCnpj = doc.length === 14, ehCpf = doc.length === 11;
+  const doc = docLimpo(cli.cnpj);
+  const ehCnpj = doc.length === 14, ehCpf = /^\d{11}$/.test(doc);
   if (!ehCnpj && !ehCpf) erros.push("Cliente sem CNPJ/CPF");
   else if (ehCnpj && !cnpjOk(doc)) erros.push("CNPJ do cliente inválido: " + cli.cnpj);
   else if (ehCpf && !cpfOk(doc)) erros.push("CPF do cliente inválido: " + cli.cnpj);
@@ -299,6 +311,21 @@ function montarNota(o) {
   const aVista = typeof ehAVista === "function" ? ehAVista(o.cond) : /vista/i.test(o.cond || "");
   const fp = { indicador_pagamento: aVista ? "0" : "1", forma_pagamento: pg.cod, valor_pagamento: total };
   if (pg.desc) fp.descricao_pagamento = pg.desc;
+  // pagamento dividido (ex.: parte no Pix, parte no boleto): cada forma com o seu valor
+  const div = pagDividido(o);
+  let formas = [fp], valorBoleto = pg.cod === "15" ? total : 0;
+  if (div) {
+    formas = div.map((x) => {
+      const f = { indicador_pagamento: aVista || x.cod !== "15" ? "0" : "1", forma_pagamento: x.cod, valor_pagamento: x.valor };
+      if (x.cod === "99") f.descricao_pagamento = "Outros";
+      return f;
+    });
+    valorBoleto = cent(div.filter((x) => x.cod === "15").reduce((t, x) => t + x.valor, 0));
+    const soma = cent(div.reduce((t, x) => t + x.valor, 0));
+    if (div.some((x) => !(x.valor > 0))) erros.push("Pagamento dividido com forma sem valor: ajuste a divisão do pagamento no painel da nota");
+    else if (soma < total) erros.push("O pagamento dividido soma " + brl(soma) + " e o pedido é " + brl(total) + ": ajuste a divisão do pagamento no painel da nota");
+    else if (soma > total && !div.some((x) => x.cod === "01")) erros.push("O pagamento dividido soma " + brl(soma) + ", mais que o pedido (" + brl(total) + "). Só dinheiro pode ter troco: ajuste a divisão do pagamento no painel da nota");
+  }
 
   const nota = {
     natureza_operacao: String(cfg.natureza || "Venda de mercadoria").slice(0, 60),
@@ -315,7 +342,7 @@ function montarNota(o) {
     uf_destinatario: uf,
     cep_destinatario: cep,
     modalidade_frete: Number(cfg.modalidadeFrete || 9),
-    formas_pagamento: [fp],
+    formas_pagamento: formas,
     items,
   };
   if (ehCnpj) nota.cnpj_destinatario = doc; else if (ehCpf) nota.cpf_destinatario = doc;
@@ -327,10 +354,10 @@ function montarNota(o) {
 
   // boleto a prazo: duplicatas pela condicao (ex.: 7/14/21)
   const dias = diasDaCondicao(o.cond);
-  if (!aVista && pg.cod === "15" && dias.length) {
+  if (!aVista && valorBoleto > 0 && dias.length) {
     let soma = 0;
     nota.duplicatas = dias.map((d, k) => {
-      const v = k === dias.length - 1 ? cent(total - soma) : cent(total / dias.length);
+      const v = k === dias.length - 1 ? cent(valorBoleto - soma) : cent(valorBoleto / dias.length);
       soma = cent(soma + v);
       return { numero: String(k + 1).padStart(3, "0"), data_vencimento: dataMaisDias(d), valor: v };
     });
@@ -429,6 +456,74 @@ function dicaRejeicao(msg) {
   })[c] || "";
 }
 
+// ---------- pagamento dividido (mais de uma forma na mesma nota) ----------
+let nfePagRasc = null; // { id, linhas: [{cod, valor}] } enquanto a divisao esta sendo editada
+const nomeFormaNFe = (c) => (FORMAS_NFE.find((f) => f[0] === c) || [c, c === "99" ? "A combinar" : "Forma " + c])[1];
+const lerValorBr = (t) => { t = String(t || "").replace(/[^\d,.-]/g, ""); if (t.includes(",")) t = t.replace(/\./g, "").replace(",", "."); return cent(parseFloat(t) || 0); };
+const valorBr = (v) => (Number(v) || 0).toFixed(2).replace(".", ",");
+function cartaoPagamentoNFe(o, id) {
+  const total = cent(o.total), div = pagDividido(o);
+  if (nfePagRasc && nfePagRasc.id === id) {
+    const linhas = nfePagRasc.linhas;
+    const opts = (c) => FORMAS_NFE.map((f) => `<option value="${f[0]}"${f[0] === c ? " selected" : ""}>${esc(f[1])}</option>`).join("");
+    return `<div class="card" id="nfePagBox" style="font-size:13px"><b>Formas de pagamento</b> <span style="color:#555">· pedido ${brl(total)}</span>
+      ${linhas.map((l, k) => `<div class="row" style="gap:6px;margin-top:6px;align-items:center">
+        <select class="inp" id="pgCod_${k}" style="flex:1.4;margin:0;padding:8px" onchange="somaPagNFe()">${opts(l.cod)}</select>
+        <input class="inp" id="pgVal_${k}" inputmode="decimal" placeholder="0,00" style="flex:1;margin:0;padding:8px" value="${l.valor ? valorBr(l.valor) : ""}" oninput="somaPagNFe()"/>
+        ${linhas.length > 2 ? `<button class="btn btn-g btn-sm" style="margin:0" onclick="tirarLinhaPagNFe('${id}',${k})">✕</button>` : ""}</div>`).join("")}
+      <div id="pgSoma" style="font-size:12px;margin-top:6px"></div>
+      <div class="row" style="margin-top:8px"><button class="btn btn-g btn-sm" style="flex:1" onclick="maisLinhaPagNFe('${id}')">➕ Outra forma</button>
+      <button class="btn btn-v btn-sm" style="flex:1" onclick="salvarPagNFe('${id}')">Salvar</button></div>
+      <div class="row" style="margin-top:6px"><button class="btn btn-g btn-sm" style="flex:1" onclick="nfePagRasc=null;desenharNFe('${id}')">Voltar</button>
+      ${div ? `<button class="btn btn-r btn-sm" style="flex:1" onclick="desfazerPagNFe('${id}')">Usar uma forma só</button>` : ""}</div>
+      <div style="font-size:11px;color:#777;margin-top:6px">Boleto a prazo: as parcelas saem só sobre o valor do boleto, pela condição do pedido.</div></div>`;
+  }
+  const pg = formaPagamento(o);
+  const resumo = div ? div.map((x) => nomeFormaNFe(x.cod) + " " + brl(x.valor)).join(" + ") : (pg.cod === "99" ? pg.desc || "Outros" : nomeFormaNFe(pg.cod)) + " " + brl(total);
+  return `<div class="card" style="font-size:13px"><b>Pagamento na nota:</b> ${esc(resumo)}
+    <button class="btn btn-g btn-sm" style="width:100%;margin-top:6px" onclick="editarPagNFe('${id}')">${div ? "✏️ Alterar divisão do pagamento" : "➗ Dividir pagamento (mais de uma forma)"}</button></div>`;
+}
+function lerLinhasPagNFe() {
+  const l = [];
+  for (let k = 0; document.getElementById("pgCod_" + k); k++) l.push({ cod: val("pgCod_" + k), valor: lerValorBr(val("pgVal_" + k)) });
+  return l;
+}
+function somaPagNFe() {
+  const el = document.getElementById("pgSoma"); if (!el || !nfePagRasc) return;
+  const o = pedidos.find((x) => x.id === nfePagRasc.id); if (!o) return;
+  const l = lerLinhasPagNFe(), soma = cent(l.reduce((t, x) => t + x.valor, 0)), total = cent(o.total), dif = cent(total - soma);
+  el.innerHTML = dif === 0 ? `<span style="color:#15803d">✓ Soma ${brl(soma)}, igual ao pedido</span>`
+    : dif > 0 ? `<span style="color:#b45309">Soma ${brl(soma)} · faltam ${brl(dif)}</span>`
+    : l.some((x) => x.cod === "01") ? `<span style="color:#15803d">Soma ${brl(soma)} · troco de ${brl(-dif)} no dinheiro</span>`
+    : `<span style="color:#d33">Soma ${brl(soma)} · passou ${brl(-dif)} (só dinheiro pode ter troco)</span>`;
+}
+function editarPagNFe(id) {
+  const o = pedidos.find((x) => x.id === id); if (!o) return;
+  const div = pagDividido(o), pg = formaPagamento(o), total = cent(o.total);
+  const cod1 = FORMAS_NFE.some((f) => f[0] === pg.cod) ? pg.cod : "15";
+  nfePagRasc = { id, linhas: div ? div.map((x) => ({ ...x })) : [{ cod: cod1, valor: total }, { cod: cod1 === "20" ? "15" : "20", valor: 0 }] };
+  desenharNFe(id); somaPagNFe();
+}
+function maisLinhaPagNFe(id) { if (!nfePagRasc) return; nfePagRasc.linhas = lerLinhasPagNFe().concat([{ cod: "20", valor: 0 }]); desenharNFe(id); somaPagNFe(); }
+function tirarLinhaPagNFe(id, k) { if (!nfePagRasc) return; const l = lerLinhasPagNFe(); l.splice(k, 1); nfePagRasc.linhas = l; desenharNFe(id); somaPagNFe(); }
+function salvarPagNFe(id) {
+  const o = pedidos.find((x) => x.id === id); if (!o) return;
+  const l = lerLinhasPagNFe(), total = cent(o.total), soma = cent(l.reduce((t, x) => t + x.valor, 0));
+  if (l.length < 2) { toast("Para dividir, informe pelo menos 2 formas"); return; }
+  if (l.some((x) => !(x.valor > 0))) { toast("Informe o valor de cada forma (ou tire a linha vazia)"); return; }
+  if (soma < total) { toast("Faltam " + brl(cent(total - soma)) + " para fechar o pedido"); return; }
+  if (soma > total && !l.some((x) => x.cod === "01")) { toast("A soma passou do pedido. Só dinheiro pode ter troco."); return; }
+  nfePagRasc = null; o.nfePag = l;
+  if (typeof gravarPedido === "function") gravarPedido(id, { nfePag: l });
+  toast("Pagamento dividido salvo ✓"); desenharNFe(id);
+}
+function desfazerPagNFe(id) {
+  const o = pedidos.find((x) => x.id === id); if (!o) return;
+  nfePagRasc = null; o.nfePag = null;
+  if (typeof gravarPedido === "function") gravarPedido(id, { nfePag: null });
+  toast("Volta a usar a forma de pagamento do pedido"); desenharNFe(id);
+}
+
 function desenharNFe(id) {
   const el = document.getElementById("nfeCorpo"); if (!el) return;
   const o = pedidos.find((x) => x.id === id); if (!o) return;
@@ -475,8 +570,9 @@ function desenharNFe(id) {
     h += `<div class="card" style="border:2px solid var(--dourado);background:#fffdf5"><b>Falta resolver antes de emitir:</b>
       <ul style="margin:6px 0 0 18px;padding:0;font-size:13px">${m.erros.map((x) => `<li style="margin:3px 0">${esc(x)}</li>`).join("")}</ul></div>`;
     const cli = m.cli || {};
+    if (m.total > 0 && (m.erros.some((x) => /pagamento/i.test(x)) || (nfePagRasc && nfePagRasc.id === id))) h += cartaoPagamentoNFe(o, id);
     h += `<div class="row">${cli.id ? `<button class="btn btn-g btn-sm" style="flex:1" onclick="fecharNFe();abrirCadastroCliente('${cli.id}')">👤 Cadastro do cliente</button>` : ""}
-      ${cli.id && soDig(cli.cnpj).length === 14 ? `<button class="btn btn-o btn-sm" style="flex:1" onclick="completarClienteCnpj('${cli.id}','${id}')">🔍 Completar pelo CNPJ</button>` : ""}</div>
+      ${cli.id && docLimpo(cli.cnpj).length === 14 ? `<button class="btn btn-o btn-sm" style="flex:1" onclick="completarClienteCnpj('${cli.id}','${id}')">🔍 Completar pelo CNPJ</button>` : ""}</div>
       <button class="btn btn-g btn-sm" style="width:100%;margin-top:6px" onclick="fecharNFe();irPara('fiscal')">⚙️ Nota Fiscal: empresa, numeração, regras e NCM</button>`;
     el.innerHTML = h; return;
   }
@@ -489,8 +585,9 @@ function desenharNFe(id) {
       <div style="font-size:18px;font-weight:800;margin-top:6px">${brl(m.total)}</div>
       ${nota.duplicatas ? `<div style="font-size:12px;color:#555">${nota.duplicatas.length} duplicata(s): ${nota.duplicatas.map((d) => dataBr(d.data_vencimento + "T12:00:00")).join(", ")}</div>` : ""}
       ${n && n.numero && n.status === "rejeitada" ? `<div style="font-size:12px;color:#555;margin-top:4px">Sai com o nº ${esc(n.numero)} (série ${esc(n.serie)})</div>` : prox && prox.proximo ? `<div style="font-size:12px;color:#555;margin-top:4px">Próximo número: ${esc(prox.proximo)} (série ${esc(prox.serie)})</div>` : ""}</div>`;
-  if (soDig(nota.cnpj_destinatario).length === 14) {
-    const cc = cadCache[soDig(nota.cnpj_destinatario) + "-" + nota.uf_destinatario];
+  h += cartaoPagamentoNFe(o, id);
+  if (cnpjLimpo(nota.cnpj_destinatario).length === 14) {
+    const cc = cadCache[cnpjLimpo(nota.cnpj_destinatario) + "-" + nota.uf_destinatario];
     h += `<div class="card" id="nfeCadBox" style="font-size:13px">${cc ? htmlCadastro(cc.r, m.cli, nota) : `<button class="btn btn-g btn-sm" style="width:100%" onclick="conferirIeSefaz('${id}')">🔎 Conferir inscrição estadual do cliente na SEFAZ</button>`}</div>`;
   }
   if (m.avisos.length) h += `<div class="card" style="background:#fffbeb;border-color:#f59e0b"><b style="font-size:13px">Atenção</b><ul style="margin:6px 0 0 18px;padding:0;font-size:12px">${m.avisos.map((x) => `<li style="margin:3px 0">${esc(x)}</li>`).join("")}</ul></div>`;
@@ -523,9 +620,9 @@ function salvarNFePedido(id, d, amb) {
 const cadCache = {};
 let nfeAbertoId = null;
 async function cadastroSefaz(cnpj, uf) {
-  const k = soDig(cnpj) + "-" + uf, c = cadCache[k];
+  const k = cnpjLimpo(cnpj) + "-" + uf, c = cadCache[k];
   if (c && Date.now() - c.t < 3600000) return c.r;
-  const r = await nfeApi("cadastro?uf=" + encodeURIComponent(uf) + "&doc=" + soDig(cnpj));
+  const r = await nfeApi("cadastro?uf=" + encodeURIComponent(uf) + "&doc=" + cnpjLimpo(cnpj));
   if (r.disponivel) cadCache[k] = { t: Date.now(), r };
   return r;
 }
@@ -564,7 +661,7 @@ function usarIeSefaz(cliId, ie) {
 }
 // confere a IE antes de enviar: corrige cadastro (232) e evita nota denegada (302)
 async function checarIeAntes(o, m) {
-  const nota = m.nota || {}; const cnpj = soDig(nota.cnpj_destinatario);
+  const nota = m.nota || {}; const cnpj = cnpjLimpo(nota.cnpj_destinatario);
   if (cnpj.length !== 14) return true;
   let r; try { r = await cadastroSefaz(cnpj, nota.uf_destinatario); } catch (e) { return true; }
   if (!r || !r.disponivel || !r.lista || !r.lista.length) return true;
@@ -742,7 +839,7 @@ async function completarClienteCnpj(cliId, pedId) {
   const c = clientes.find((x) => x.id === cliId); if (!c) return;
   toast("Buscando CNPJ…");
   try {
-    const r = await fetch("https://brasilapi.com.br/api/cnpj/v1/" + soDig(c.cnpj));
+    const r = await fetch("https://brasilapi.com.br/api/cnpj/v1/" + cnpjLimpo(c.cnpj));
     if (!r.ok) throw new Error();
     const d = await r.json();
     const novo = {};
@@ -808,7 +905,7 @@ function viewFiscal() {
   const e = emitenteRascunho || st.emitente || {};
   const emitente = `<div class="card">
     <div style="font-weight:700;font-size:14px;margin-bottom:6px">🏢 Empresa emitente</div>
-    <div class="row"><input class="inp" id="emCnpjF" placeholder="CNPJ" value="${esc(e.cnpj || (ce && ce.cnpj) || soDig((typeof empresa !== "undefined" && empresa.cnpj) || ""))}" style="margin-top:0"/>
+    <div class="row"><input class="inp" id="emCnpjF" placeholder="CNPJ" value="${esc(e.cnpj || (ce && ce.cnpj) || cnpjLimpo((typeof empresa !== "undefined" && empresa.cnpj) || ""))}" style="margin-top:0"/>
     <button class="btn btn-o" onclick="buscarEmitenteCnpj()">🔍 Receita</button></div>
     <label class="lb" style="margin-top:8px;display:block">Razão social</label><input class="inp" id="emRazaoF" value="${esc(e.razao || "")}"/>
     <div class="fgrid" style="margin-top:8px"><div><label class="lb">Nome fantasia</label><input class="inp" id="emFantF" value="${esc(e.fantasia || "")}"/></div>
@@ -1036,7 +1133,7 @@ async function enviarCertificado() {
   if (!senha) { toast("Digite a senha do certificado no campo 2 (a que veio com o arquivo)"); if (campoSenha) campoSenha.focus(); return; }
   // o nome do arquivo costuma trazer o CNPJ: avisa se nao for o da empresa cadastrada no app
   const cnpjArq = (String(f.name).match(/\d{14}/) || [""])[0];
-  const cnpjEmp = soDig((typeof empresa !== "undefined" && empresa.cnpj) || (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.cnpj) || "");
+  const cnpjEmp = cnpjLimpo((typeof empresa !== "undefined" && empresa.cnpj) || (nfeStatus && nfeStatus.emitente && nfeStatus.emitente.cnpj) || "");
   if (cnpjArq && cnpjEmp.length === 14 && cnpjArq.slice(0, 8) !== cnpjEmp.slice(0, 8) &&
     !confirm("Atenção: o nome do arquivo indica o CNPJ " + cnpjArq + ", diferente do CNPJ da empresa (" + cnpjEmp + ").\n\nA NF-e só sai com o certificado do MESMO CNPJ da empresa emitente. Enviar mesmo assim?")) return;
   try {
@@ -1047,8 +1144,8 @@ async function enviarCertificado() {
   } catch (e) { toast(e.message); }
 }
 async function buscarEmitenteCnpj() {
-  const cnpj = soDig(val("emCnpjF"));
-  if (cnpj.length !== 14) { toast("CNPJ deve ter 14 dígitos"); return; }
+  const cnpj = cnpjLimpo(val("emCnpjF"));
+  if (!cnpjOk(cnpj)) { toast("CNPJ inválido: confira os 14 números e letras"); return; }
   toast("Buscando CNPJ…");
   try {
     const r = await fetch("https://brasilapi.com.br/api/cnpj/v1/" + cnpj);
@@ -1068,10 +1165,10 @@ async function buscarEmitenteCnpj() {
 }
 async function salvarEmitenteFiscal() {
   const d = {
-    cnpj: soDig(val("emCnpjF")), razao: val("emRazaoF"), fantasia: val("emFantF"), ie: soDig(val("emIeF")), crt: val("emCrtF"),
+    cnpj: cnpjLimpo(val("emCnpjF")), razao: val("emRazaoF"), fantasia: val("emFantF"), ie: soDig(val("emIeF")), crt: val("emCrtF"),
     fone: soDig(val("emFoneF")), cep: soDig(val("emCepF")), numero: val("emNumF"), logradouro: val("emRuaF"), complemento: val("emComplF"),
     bairro: val("emBairroF"), xMun: val("emCidadeF"), uf: val("emUfF"), cMun: soDig(val("emIbgeF")),
-    email: val("emEmailF"), rtCnpj: soDig(val("emRtCnpjF")), rtContato: val("emRtContF"), rtEmail: val("emRtEmailF"), rtFone: soDig(val("emRtFoneF")),
+    email: val("emEmailF"), rtCnpj: cnpjLimpo(val("emRtCnpjF")), rtContato: val("emRtContF"), rtEmail: val("emRtEmailF"), rtFone: soDig(val("emRtFoneF")),
   };
   if (d.cMun.length !== 7 && d.xMun && d.uf) { try { d.cMun = await codigoIbge(d.xMun, d.uf); } catch (e) {} }
   try {

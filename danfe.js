@@ -1,6 +1,6 @@
 /* =====================================================================
    DANFE (retrato, A4) gerado no proprio aparelho a partir do XML autorizado.
-   Usa o jsPDF que ja esta em lib/. Codigo de barras Code-128C da chave.
+   Usa o jsPDF que ja esta em lib/. Codigo de barras Code-128C da chave (128A/C quando a chave tem letras).
    ===================================================================== */
 
 // tabela de barras do Code 128 (fonte: JsBarcode, licenca MIT)
@@ -10,6 +10,28 @@ function barras128C(digitos) {
   for (let i = 0; i < digitos.length; i += 2) cod.push(parseInt(digitos.substr(i, 2), 10));
   let soma = cod[0];
   for (let i = 1; i < cod.length; i++) soma += cod[i] * i;
+  cod.push(soma % 103, 106);
+  return cod.map((c) => String(C128[c])).join("");
+}
+// chave com letras (CNPJ alfanumerico, NT 2026.004): Code-128C nos trechos so com
+// numeros e Code-128A nas letras, trocando de conjunto no meio do codigo
+function barras128(txt) {
+  txt = String(txt || "");
+  if (/^(\d\d)+$/.test(txt)) return barras128C(txt);
+  const cod = []; let conj = "", i = 0;
+  const numeros = (k) => { let j = k; while (j < txt.length && txt[j] >= "0" && txt[j] <= "9") j++; return j - k; };
+  while (i < txt.length) {
+    const r = numeros(i);
+    if (r >= 2 && (conj === "C" || conj === "" || r >= 4)) {
+      if (conj !== "C") { cod.push(conj ? 99 : 105); conj = "C"; }
+      for (let k = Math.floor(r / 2); k > 0; k--) { cod.push(parseInt(txt.substr(i, 2), 10)); i += 2; }
+    } else {
+      if (conj !== "A") { cod.push(conj ? 101 : 103); conj = "A"; }
+      cod.push(txt.charCodeAt(i) - 32); i++;
+    }
+  }
+  let soma = cod[0];
+  for (let k = 1; k < cod.length; k++) soma += cod[k] * k;
   cod.push(soma % 103, 106);
   return cod.map((c) => String(C128[c])).join("");
 }
@@ -51,11 +73,11 @@ function gerarDanfe(xml, opcoes) {
   const num = (s) => Number(s || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const qtd = (s) => Number(s || 0).toLocaleString("pt-BR", { maximumFractionDigits: 4 });
   const unit = (s) => Number(s || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 10 });
-  const fdoc = (d) => (d.length === 14 ? d.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/, "$1.$2.$3/$4-$5") : d.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, "$1.$2.$3-$4"));
+  const fdoc = (d) => (d.length === 14 ? d.replace(/([0-9A-Z]{2})([0-9A-Z]{3})([0-9A-Z]{3})([0-9A-Z]{4})(\d{2})/, "$1.$2.$3/$4-$5") : d.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/, "$1.$2.$3-$4"));
   const fcep = (c) => String(c || "").replace(/(\d{5})(\d{3})/, "$1-$2");
   const fdata = (d) => (d ? d.slice(8, 10) + "/" + d.slice(5, 7) + "/" + d.slice(0, 4) : "");
   const fhora = (d) => (d && d.length > 16 ? d.slice(11, 19) : "");
-  const chaveF = n.chave.replace(/(\d{4})/g, "$1 ").trim();
+  const chaveF = n.chave.replace(/(.{4})/g, "$1 ").trim();
   const nNF = String(n.ide.nNF).padStart(9, "0").replace(/(\d{3})(\d{3})(\d{3})/, "$1.$2.$3");
   const modF = { 0: "0-Por conta do Remetente", 1: "1-Por conta do Destinatário", 2: "2-Por conta de Terceiros", 3: "3-Próprio por conta do Remetente", 4: "4-Próprio por conta do Destinatário", 9: "9-Sem Ocorrência de Transporte" }[n.modFrete] || n.modFrete;
 
@@ -124,7 +146,7 @@ function gerarDanfe(xml, opcoes) {
     pdf.setFont("helvetica", "normal"); pdf.setFontSize(7); pdf.text("FOLHA " + pagina + "/" + total, M + 97, y + 30, { align: "center" });
     // chave + barras
     pdf.rect(M + 114, y, 86, 32);
-    const bits = barras128C(n.chave), larg = 80 / bits.length;
+    const bits = barras128(n.chave), larg = 80 / bits.length;
     for (let i = 0; i < bits.length; i++) if (bits[i] === "1") pdf.rect(M + 117 + i * larg, y + 2, larg, 11, "F");
     caixa(M + 114, y + 14, 86, 7, "Chave de acesso", chaveF, { tam: 7.2, negrito: true, centro: true });
     pdf.setFontSize(6.5);
