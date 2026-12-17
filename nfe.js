@@ -784,6 +784,7 @@ function viewFiscal() {
     ${ce ? `<div style="font-size:13px;margin-bottom:8px;${ce.vencido ? "color:#d33" : ""}"><b>${esc(ce.nome || "")}</b><br>CNPJ ${esc(ce.cnpj)} · válido até <b>${esc(new Date(ce.validoAte).toLocaleDateString("pt-BR"))}</b> (${ce.vencido ? "VENCIDO" : ce.diasRestantes + " dias"})</div>`
       : `<div style="font-size:13px;color:#b45309;margin-bottom:8px">${esc(st.erroCert || "Nenhum certificado enviado.")}</div>`}
     <div style="font-size:12px;color:#555;margin-bottom:6px">Vai cifrado para o servidor fiscal da Eiko Vida; não fica no aparelho nem no Firebase.</div>
+    ${cartaoCofre(st)}
     <label class="lb" style="font-weight:700">1. Arquivo do certificado (.pfx ou .p12)</label>
     <input class="inp" id="nfeArqCert" type="file" accept=".pfx,.p12,application/x-pkcs12" style="margin-top:2px"/>
     <label class="lb" style="font-weight:700;display:block;margin-top:10px">2. Senha do certificado</label>
@@ -943,6 +944,34 @@ function viewFiscal() {
 
   setTimeout(limparSenhaCertAuto, 300); setTimeout(limparSenhaCertAuto, 1500);
   return `<h2 class="tit">Nota Fiscal (NF-e)</h2>${conexao}${ambienteCard}${avisoBackup}${certificado}${emitente}${numeracao}${regras}${prods}${contador}`;
+}
+
+// cofre do certificado: chave propria (NFE_COFRE) so no Netlify, diferente da senha do app
+function cartaoCofre(st) {
+  const cf = st && st.cofre;
+  if (!cf || !st.certificado) return "";
+  if (cf.separado) return `<div style="font-size:12px;color:#15803d;margin-bottom:8px">🔒 Cofre com chave própria: a senha do app não abre o certificado.</div>`;
+  if (cf.aviso) return `<div style="font-size:12px;color:#d33;margin-bottom:8px"><b>Chave do cofre:</b> ${esc(cf.aviso)}</div>`;
+  if (!st.producaoLiberada) return "";
+  return `<div style="font-size:12px;background:#fffbeb;border:1px solid #f59e0b;border-radius:8px;padding:8px;margin-bottom:8px">
+    <b>Proteja o certificado:</b> hoje a senha do app também abre o certificado. Dê a ele uma chave própria (uma vez só):
+    <ol style="margin:6px 0 6px 18px;padding:0">
+      <li>Toque em <b>Gerar chave do cofre</b> (ela é copiada; não fica guardada neste aparelho).</li>
+      <li>No Netlify, projeto do servidor fiscal › Project configuration › Environment variables › <b>Add a variable</b>: nome <b>NFE_COFRE</b>, cole o valor e marque que é secreto.</li>
+      <li>Publique de novo o servidor (Deploys › Trigger deploy) e toque aqui em <b>Salvar e conectar</b>.</li>
+    </ol>
+    Não apague nem troque a NFE_COFRE depois: sem ela o certificado não abre e precisa ser enviado de novo.
+    <div class="row" style="margin-top:6px"><input class="inp" id="nfeChaveCofre" readonly placeholder="a chave aparece aqui" style="margin-top:0"/>
+    <button class="btn btn-o btn-sm" type="button" style="flex:0 0 auto" onclick="gerarChaveCofre()">🎲 Gerar chave do cofre</button></div>
+  </div>`;
+}
+function gerarChaveCofre() {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const r = new Uint32Array(40); crypto.getRandomValues(r);
+  const s = Array.from(r, (n) => abc[n % abc.length]).join("");
+  const el = document.getElementById("nfeChaveCofre"); if (el) el.value = s;
+  const ok = () => toast("Chave do cofre gerada e copiada ✓ Cole no Netlify como NFE_COFRE");
+  try { navigator.clipboard.writeText(s).then(ok, () => toast("Chave gerada — copie o campo e cole no Netlify (NFE_COFRE)")); } catch (e) { toast("Chave gerada — copie o campo e cole no Netlify (NFE_COFRE)"); }
 }
 
 function gerarSenhaFiscal() {

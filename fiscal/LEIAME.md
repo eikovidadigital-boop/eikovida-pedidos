@@ -12,6 +12,7 @@ Emite NF-e modelo 55 direto na SEFAZ com o certificado A1 da empresa. Roda no Ne
 3. Antes de publicar, em **Environment variables** criar:
    - `NFE_CHAVE` = uma senha forte de 16+ caracteres (é a "senha da área fiscal" que vai no app). Marcar como secreta.
    - `NFE_AMBIENTE` = `homologacao`
+   - `NFE_COFRE` = outra senha forte, de 32+ caracteres, diferente da `NFE_CHAVE` (botão "Gerar chave do cofre" no app). Tranca o certificado; não vai para o aparelho. Marcar como secreta. Nunca apagar nem trocar depois: sem ela o certificado precisa ser enviado de novo.
 4. Publicar. Copiar o endereço do site (ex.: `https://eikovida-fiscal.netlify.app`). Dá para renomear em Site configuration › Change site name.
 5. No app: Menu › Nota Fiscal → endereço do servidor + senha → **Salvar e conectar** → **Testar SEFAZ**.
 6. Enviar o certificado (.pfx + senha), preencher a empresa emitente (botão Receita), numeração de teste, regras fiscais e NCM dos produtos.

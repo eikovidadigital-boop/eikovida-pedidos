@@ -1,5 +1,5 @@
 // Regras do emissor: certificado, emitente, numeracao e o ciclo de vida de cada nota.
-import { lerPfx, resumoCert, cifrar, decifrar } from "./certificado.mjs";
+import { lerPfx, resumoCert, cifrar, decifrar, versaoCofre } from "./certificado.mjs";
 import { montarNFe, nfeAssinada, montarEvento, eventoAssinado, montarInutilizacao, inutilizacaoAssinada, CUF } from "./nfe.mjs";
 import { chamar, urlServico, msgAutorizacao, msgConsulta, msgStatus, msgEvento, lerProtocolo, lerEvento, nfeProc, procEvento, desentidade, urlCadastro, msgCadastro, lerCadastro } from "./sefaz.mjs";
 import { comTrava } from "./armazem.mjs";
@@ -41,14 +41,48 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
   const tpAmb = (amb) => (amb === "producao" ? 1 : 2);
   let certCache = null;
 
+  // chave propria do cofre (NFE_COFRE): precisa ter 32+ caracteres e ser diferente da senha do app
+  const chaveCofre = () => {
+    const k = String(env.NFE_COFRE || "");
+    return k.length >= 32 && k !== String(env.NFE_CHAVE || "") ? k : "";
+  };
+  function avisoCofre() {
+    const k = String(env.NFE_COFRE || "");
+    if (!k) return "";
+    if (k === String(env.NFE_CHAVE || "")) return "NFE_COFRE está igual à senha da área fiscal. Ela precisa ser outra (use o botão Gerar chave do cofre).";
+    if (k.length < 32) return "NFE_COFRE precisa ter pelo menos 32 caracteres (use o botão Gerar chave do cofre).";
+    return "";
+  }
+  // so troca o cofre de lugar no servidor de producao (as previas do Netlify usam o mesmo armazenamento
+  // e rodam codigo que ainda nao foi para o ar)
+  const podeMigrar = () => !!chaveCofre() && producaoLiberada();
+
   async function cert() {
     const r = await arm.getJSONEtag("cofre/certificado");
     if (!r.data) throw erroUsuario("Certificado digital ainda não enviado (Menu › Nota Fiscal › Certificado)");
     if (certCache && certCache.etag === r.etag) return certCache.c;
-    const { pfx, senha } = decifrar(r.data, env.NFE_CHAVE);
-    const c = lerPfx(pfx, senha);
+    let segredo;
+    if (versaoCofre(r.data) === 2) {
+      segredo = chaveCofre();
+      if (!segredo) throw erroUsuario("O certificado está trancado com a chave do cofre (NFE_COFRE), mas ela não está no Netlify. Volte a variável NFE_COFRE com o mesmo valor e publique de novo.");
+    } else segredo = env.NFE_CHAVE;
+    const guardado = decifrar(r.data, segredo);
+    const c = lerPfx(guardado.pfx, guardado.senha);
+    if (versaoCofre(r.data) === 1 && podeMigrar()) {
+      // tranca de novo com a chave propria do cofre; a copia antiga (pela senha do app) e substituida
+      const nova = cifrar(guardado, chaveCofre(), 2);
+      decifrar(nova, chaveCofre()); // confere antes de gravar
+      await arm.setJSON("cofre/certificado", nova, { onlyIfMatch: r.etag });
+      certCache = null;
+      return c;
+    }
     certCache = { etag: r.etag, c };
     return c;
+  }
+  async function estadoCofre() {
+    const r = await arm.getJSON("cofre/certificado");
+    const separado = !!r && versaoCofre(r) === 2;
+    return { separado, chaveConfigurada: !!chaveCofre(), aviso: avisoCofre() };
   }
   async function emitente() {
     const e = await arm.getJSON("config/emitente");
@@ -67,7 +101,9 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     if (so(c.cnpj).length !== 14) throw erroUsuario("Este não é um certificado de empresa (e-CNPJ). A NF-e precisa do e-CNPJ A1 da empresa emitente.");
     const e = await arm.getJSON("config/emitente");
     if (e && so(e.cnpj) && so(e.cnpj).slice(0, 8) !== c.cnpj.slice(0, 8)) throw erroUsuario("O certificado é do CNPJ " + c.cnpj + ", diferente da empresa configurada (" + e.cnpj + ")");
-    await arm.setJSON("cofre/certificado", cifrar({ pfx: pfxBase64, senha: String(senha || "") }, env.NFE_CHAVE));
+    const guardar = { pfx: pfxBase64, senha: String(senha || "") };
+    // com NFE_COFRE no servidor de producao: cofre v2 (chave propria); senao, o formato antigo
+    await arm.setJSON("cofre/certificado", podeMigrar() ? cifrar(guardar, chaveCofre(), 2) : cifrar(guardar, env.NFE_CHAVE, 1));
     certCache = null;
     return resumo;
   }
@@ -340,7 +376,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     try { certificado = resumoCert(await cert()); } catch (e) { erroCert = e.message; }
     const em = await arm.getJSON("config/emitente");
     const lista = await notas(amb);
-    const out = { ok: true, ambiente: amb, producaoLiberada: producaoLiberada(), certificado, erroCert, emitente: em, numeracao: await numeracao(), buracos: await buracos(amb, lista), backup: await backupPendente(amb, lista) };
+    const out = { ok: true, ambiente: amb, producaoLiberada: producaoLiberada(), certificado, erroCert, cofre: await estadoCofre(), emitente: em, numeracao: await numeracao(), buracos: await buracos(amb, lista), backup: await backupPendente(amb, lista) };
     if (sefaz && certificado && em) {
       try {
         const resp = await enviar(em.uf, amb, "stat", msgStatus(CUF[em.uf], tpAmb(amb)), await cert());
