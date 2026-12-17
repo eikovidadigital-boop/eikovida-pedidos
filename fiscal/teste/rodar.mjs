@@ -17,6 +17,8 @@ const recebidos = [];
 let numeroBling = null; // simula numero ja usado por outro sistema
 let numeroInutilizado = null; // simula numero inutilizado por outro sistema
 let numeroDenegado = null; // simula uso denegado (IE do cliente irregular)
+const numerosBling = new Set(); // varios numeros seguidos ja usados fora
+let atrasoAut = 0; // SEFAZ lenta (ms) na autorizacao
 
 const autorizadas = new Map();
 const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: ler("ca.pem"), requestCert: true, rejectUnauthorized: true }, (req, res) => {
@@ -32,7 +34,7 @@ const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: 
       const chave = /Id="NFe(\d{44})"/.exec(b)[1];
       const nNF = Number(tag(b, "nNF"));
       fs.writeFileSync(path.join(saida, "enviada-" + nNF + ".xml"), b.replace(/^[\s\S]*?<enviNFe/, "<enviNFe").replace(/<\/nfeDadosMsg>[\s\S]*$/, ""));
-      const cStat = nNF === numeroBling ? "539" : nNF === numeroInutilizado ? "206" : nNF === numeroDenegado ? "302" : "100";
+      const cStat = nNF === numeroBling || numerosBling.has(nNF) ? "539" : nNF === numeroInutilizado ? "206" : nNF === numeroDenegado ? "302" : "100";
       const xM = cStat === "100" ? "Autorizado o uso da NF-e" : cStat === "302" ? "Uso Denegado: Irregularidade fiscal do destinatario" : cStat === "206" ? "Rejeicao: NF-e ja esta inutilizada na Base de dados da SEFAZ" : "Rejeicao: Duplicidade de NF-e com diferenca na Chave de Acesso";
       if (cStat === "100" || cStat === "302") autorizadas.set(chave, "135" + String(Date.now()).slice(-12));
       r = '<retEnviNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><verAplic>T</verAplic><cStat>104</cStat><xMotivo>Lote processado</xMotivo><cUF>25</cUF><dhRecbto>2026-12-15T20:00:00-03:00</dhRecbto><protNFe versao="4.00"><infProt><tpAmb>2</tpAmb><verAplic>T</verAplic><chNFe>' + chave + "</chNFe><dhRecbto>2026-12-15T20:00:01-03:00</dhRecbto>" + (cStat === "100" || cStat === "302" ? "<nProt>" + autorizadas.get(chave) + "</nProt><digVal>AAAAAAAAAAAAAAAAAAAAAAAAAAA=</digVal>" : "") + "<cStat>" + cStat + "</cStat><xMotivo>" + xM + "</xMotivo></infProt></protNFe></retEnviNFe>";
@@ -53,8 +55,8 @@ const srv = https.createServer({ key: ler("srv.key"), cert: ler("srv.pem"), ca: 
     } else if (servico === "stat") {
       r = '<retConsStatServ xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><tpAmb>2</tpAmb><cStat>107</cStat><xMotivo>Servico em Operacao</xMotivo></retConsStatServ>';
     }
-    res.writeHead(200, { "content-type": "application/soap+xml" });
-    res.end(env(r));
+    const responder = () => { if (res.destroyed) return; res.writeHead(200, { "content-type": "application/soap+xml" }); res.end(env(r)); };
+    if (servico === "aut" && atrasoAut) setTimeout(responder, atrasoAut); else responder();
   });
 });
 
@@ -231,6 +233,38 @@ srv.listen(0, async () => {
     const svcN = criarServico({ arm: armN, env: envC, sefazBase: "https://localhost:" + porta, caExtra: [] });
     await svcN.salvarCertificado({ pfxBase64: ler("teste.pfx").toString("base64"), senha: "senha123" });
     ok(Number((await armN.getJSON("cofre/certificado")).v) === 2, "certificado novo ja vai para o cofre com chave propria");
+
+    // tempo da funcao no Netlify (10 s): o servidor nunca passa do limite que recebeu
+    const armT = await copiar(arm);
+    const svcT = criarServico({ arm: armT, env, sefazBase: "https://localhost:" + porta, caExtra: [fs.readFileSync(path.join(dirCert, "ca.pem"), "utf8")] });
+    atrasoAut = 6000;
+    let t0 = Date.now();
+    const rT = await svcT.emitir({ ref: "ped-Nlenta-1", nota, limite: Date.now() + 3500 });
+    const gasto = Date.now() - t0;
+    ok(rT.status === "incerto" && gasto < 3600, "SEFAZ lenta: devolve 'incerto' dentro do limite (" + gasto + " ms) em vez de estourar");
+    await new Promise((r) => setTimeout(r, 3000)); // a SEFAZ falsa termina de processar (autoriza)
+    atrasoAut = 0;
+    const rT2 = await svcT.consultar({ ref: rT.ref, limite: Date.now() + 8500 });
+    ok(rT2.status === "autorizado" && rT2.numero === rT.numero && rT2.chave === rT.chave, "consulta depois acha a nota autorizada, mesmo numero e chave (sem duplicar)");
+    // varios numeros ja usados fora com pouco tempo: para no meio e continua na proxima chamada
+    const nAtual = (await armT.getJSON("numeracao")).homologacao.proximo;
+    [0, 1, 2, 3].forEach((k) => numerosBling.add(nAtual + k));
+    atrasoAut = 900;
+    t0 = Date.now();
+    const rP = await svcT.emitir({ ref: "ped-Npula-1", nota, limite: Date.now() + 5000 });
+    ok(rP.continuar === true && rP.status === "pular" && Date.now() - t0 < 5100, "pouco tempo e numeros usados fora: para no limite e pede para continuar (" + (Date.now() - t0) + " ms)");
+    atrasoAut = 0;
+    let rP2 = rP;
+    for (let k = 0; k < 5 && rP2.continuar; k++) rP2 = await svcT.emitir({ ref: "ped-Npula-1", nota, limite: Date.now() + 8500 });
+    ok(rP2.status === "autorizado" && rP2.numero === nAtual + 4 && rP2.pulados.length === 4, "continua e sai com o numero " + rP2.numero + " depois de pular 4");
+    const autorizadasPula = [...autorizadas.keys()].filter((ch) => Number(ch.slice(25, 34)) >= nAtual && Number(ch.slice(25, 34)) <= nAtual + 4);
+    ok(autorizadasPula.length === 1, "uma unica nota autorizada para o pedido");
+    // trava ocupada: espera so o que cabe
+    await armT.setJSON("trava/emissao-homologacao", { ate: Date.now() + 25000 });
+    t0 = Date.now(); erro = "";
+    try { await svcT.emitir({ ref: "ped-Ntrava-1", nota, limite: Date.now() + 6000 }); } catch (e) { erro = e.message; }
+    ok(/Outra nota/.test(erro) && Date.now() - t0 < 6000, "outra nota em andamento: avisa sem estourar o tempo (" + (Date.now() - t0) + " ms)");
+    await armT.del("trava/emissao-homologacao");
   } catch (e) {
     console.error("ERRO", e);
     process.exitCode = 1;

@@ -41,7 +41,11 @@ function mesma(a, b) {
   return timingSafeEqual(x, y);
 }
 
+// Netlify Free corta a funcao em 10 s: o servidor trabalha ate 8,5 s e devolve o que tiver.
+const TEMPO_FUNCAO = 8500;
+
 export default async (req) => {
+  const limite = Date.now() + TEMPO_FUNCAO;
   const env = process.env;
   const url = new URL(req.url);
   const origem = req.headers.get("origin") || "";
@@ -67,8 +71,8 @@ export default async (req) => {
     else if (rota === "emitente" && req.method === "POST") r = { ok: true, emitente: await svc.salvarEmitente(corpo) };
     else if (rota === "ambiente" && req.method === "POST") r = await svc.trocarAmbiente(corpo);
     else if (rota === "numeracao" && req.method === "POST") r = { ok: true, numeracao: await svc.salvarNumeracao(corpo) };
-    else if (rota === "emitir" && req.method === "POST") r = { ok: true, ...(await svc.emitir(corpo)) };
-    else if (rota === "consultar" && req.method === "GET") r = { ok: true, ...(await svc.consultar({ ref: q("ref") })) };
+    else if (rota === "emitir" && req.method === "POST") r = { ok: true, ...(await svc.emitir({ ref: corpo.ref, nota: corpo.nota, limite })) };
+    else if (rota === "consultar" && req.method === "GET") r = { ok: true, ...(await svc.consultar({ ref: q("ref"), limite })) };
     else if (rota === "cancelar" && req.method === "POST") r = { ok: true, ...(await svc.cancelar({ ref: q("ref"), justificativa: corpo.justificativa })) };
     else if (rota === "cce" && req.method === "POST") r = { ok: true, ...(await svc.cce({ ref: q("ref"), correcao: corpo.correcao })) };
     else if (rota === "inutilizar" && req.method === "POST") r = await svc.inutilizar(corpo);

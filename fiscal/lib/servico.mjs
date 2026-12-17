@@ -90,7 +90,14 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     return e;
   }
   const url = (uf, amb, servico) => urlServico(uf, amb, servico, sefazBase);
-  const enviar = (uf, amb, servico, xml, c) => chamar({ url: url(uf, amb, servico), servico, xml, cert: c, caExtra });
+  const enviar = (uf, amb, servico, xml, c, timeoutMs) => chamar({ url: url(uf, amb, servico), servico, xml, cert: c, caExtra, timeoutMs });
+  // Netlify Free corta a funcao em 10 s. O app manda o pedido e o servidor reparte o tempo que sobra:
+  // a SEFAZ nunca recebe uma espera maior do que cabe, e o que nao cabe fica para a proxima chamada.
+  const TEMPO_SEFAZ = 7000;   // espera maxima por uma resposta da SEFAZ
+  const FOLGA = 900;          // tempo para gravar o resultado depois da resposta
+  const MINIMO_ENVIO = 2500;  // abaixo disso nem tenta enviar: deixa para a proxima chamada
+  const relogio = (limite) => () => (limite ? limite - Date.now() : Infinity);
+  const esperaSefaz = (resta) => Math.max(1000, Math.min(TEMPO_SEFAZ, resta() - FOLGA));
 
   // ---------- certificado ----------
   async function salvarCertificado({ pfxBase64, senha }) {
@@ -148,9 +155,8 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
   }
   async function maiorUsado(amb, serie) {
     let maior = 0;
-    for (const k of await arm.list("nota/" + amb + "/")) {
-      const r = await arm.getJSON(k);
-      if (r && Number(r.serie) === Number(serie) && r.numero && r.status !== "rejeitada") maior = Math.max(maior, Number(r.numero));
+    for (const r of await notas(amb)) {
+      if (Number(r.serie) === Number(serie) && r.numero && r.status !== "rejeitada") maior = Math.max(maior, Number(r.numero));
     }
     return maior;
   }
@@ -184,8 +190,8 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
   const chaveRegistro = (amb, ref) => "nota/" + amb + "/" + ref;
   async function gravar(amb, rec) { rec.atualizadoEm = agora().toISOString(); await arm.setJSON(chaveRegistro(amb, rec.ref), rec); return rec; }
 
-  async function aplicarConsulta(amb, rec, c) {
-    const resp = await enviar((await emitente()).uf, amb, "cons", msgConsulta(rec.chave, tpAmb(amb)), c);
+  async function aplicarConsulta(amb, rec, c, timeoutMs) {
+    const resp = await enviar((await emitente()).uf, amb, "cons", msgConsulta(rec.chave, tpAmb(amb)), c, timeoutMs);
     const cStat = tag(resp, "cStat");
     const prot = bloco(resp, "protNFe");
     const inf = prot ? tag(prot, "infProt") : "";
@@ -211,21 +217,30 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     return gravar(amb, rec);
   }
 
-  async function emitir({ ref: base, nota }) {
+  async function emitir({ ref: base, nota, limite }) {
+    const resta = relogio(limite);
     if (!/^[A-Za-z0-9_-]{3,58}$/.test(String(base || ""))) throw erroUsuario("Referência inválida");
     const amb = await ambienteAtual();
     const ref = prefixo(amb) + "-" + base;
     const [c, em] = [await cert(), await emitente()];
     if (c.cnpj.slice(0, 8) !== so(em.cnpj).slice(0, 8)) throw erroUsuario("Certificado não pertence à empresa emitente");
     if (resumoCert(c).vencido) throw erroUsuario("Certificado digital vencido. Envie o certificado novo.");
+    // espera pela trava so o que cabe no tempo da funcao
+    const esperaTrava = Math.max(0, Math.min(15000, resta() - MINIMO_ENVIO - 1500));
     return comTrava(arm, "emissao-" + amb, async () => {
       let rec = (await arm.getJSON(chaveRegistro(amb, ref))) || { ref, ambiente: amb, tentativas: 0, pulados: [], criadoEm: agora().toISOString() };
       if (["autorizado", "cancelado", "denegado"].includes(rec.status)) return rec;
       if (["enviando", "incerto", "processando"].includes(rec.status) && rec.chave) {
-        try { rec = await aplicarConsulta(amb, rec, c); } catch (e) { if (e.rede) throw erroUsuario("SEFAZ fora do ar agora. Tente em alguns minutos.", { rede: true }); throw e; }
+        if (resta() < MINIMO_ENVIO) return { ...rec, continuar: true };
+        try { rec = await aplicarConsulta(amb, rec, c, esperaSefaz(resta)); } catch (e) { if (e.rede) throw erroUsuario("SEFAZ fora do ar agora. Tente em alguns minutos.", { rede: true }); throw e; }
         if (rec.status !== "rejeitada") return rec;
       }
       for (let volta = 0; volta < 6; volta++) {
+        // sem tempo para mais uma volta: nada foi enviado nesta volta; o app chama de novo e continua daqui
+        if (resta() < MINIMO_ENVIO) {
+          if (rec.status === "pular") await gravar(amb, rec);
+          return { ...rec, continuar: true };
+        }
         if (!rec.numero || rec.status === "pular") {
           const r = await reservarNumero(amb);
           rec.numero = r.numero; rec.serie = r.serie; rec.cNF = null; rec.chave = null;
@@ -242,7 +257,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
         await gravar(amb, rec);
         let resp;
         try {
-          resp = await enviar(em.uf, amb, "aut", msgAutorizacao(assinada, String(Date.now()).slice(-15)), c);
+          resp = await enviar(em.uf, amb, "aut", msgAutorizacao(assinada, String(Date.now()).slice(-15)), c, esperaSefaz(resta));
         } catch (e) {
           if (!e.rede) throw e;
           rec.status = "incerto"; rec.xMotivo = e.message;
@@ -261,6 +276,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
           // numero ja usado (539) ou ja inutilizado (206) por outro sistema (ex.: Bling): pula e tenta o seguinte
           rec.pulados = (rec.pulados || []).concat([{ numero: rec.numero, serie: rec.serie, motivo: rec.xMotivo }]);
           rec.status = "pular";
+          await gravar(amb, rec);
           continue;
         }
         if (DENEGADA.includes(p.cStat)) {
@@ -274,7 +290,7 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
       }
       rec.status = "rejeitada"; rec.xMotivo = "Vários números seguidos já usados ou inutilizados por outro sistema. Confira o próximo número em Menu › Nota Fiscal › Numeração.";
       return gravar(amb, rec);
-    });
+    }, esperaTrava);
   }
 
   async function registro(ref) {
@@ -285,10 +301,11 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     return { amb, rec };
   }
 
-  async function consultar({ ref }) {
+  async function consultar({ ref, limite }) {
+    const resta = relogio(limite);
     const { amb, rec } = await registro(ref);
     if (["enviando", "incerto", "processando"].includes(rec.status) && rec.chave) {
-      try { return await aplicarConsulta(amb, rec, await cert()); }
+      try { return await aplicarConsulta(amb, rec, await cert(), esperaSefaz(resta)); }
       catch (e) { if (e.rede) return { ...rec, aviso: "SEFAZ sem resposta agora" }; throw e; }
     }
     return rec;
@@ -338,9 +355,8 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     if (!(a >= 1 && b >= a && b - a < 1000)) throw erroUsuario("Faixa de números inválida");
     const j = String(justificativa || "").trim();
     if (j.length < 15) throw erroUsuario("O motivo precisa ter pelo menos 15 caracteres");
-    for (const k of await arm.list("nota/" + amb + "/")) {
-      const r = await arm.getJSON(k);
-      if (r && Number(r.serie) === s && r.numero >= a && r.numero <= b && ["autorizado", "cancelado", "denegado", "enviando", "incerto", "processando"].includes(r.status))
+    for (const r of await notas(amb)) {
+      if (Number(r.serie) === s && r.numero >= a && r.numero <= b && ["autorizado", "cancelado", "denegado", "enviando", "incerto", "processando"].includes(r.status))
         throw erroUsuario("O número " + r.numero + " tem nota (" + r.status + ") neste sistema — não pode inutilizar");
     }
     const [c, em] = [await cert(), await emitente()];
@@ -358,10 +374,14 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     throw erroUsuario("A SEFAZ não aceitou a inutilização: " + cStat + " — " + xMotivo);
   }
 
-  async function notas(amb) {
+  // le varias chaves ao mesmo tempo (em lotes): com centenas de notas, ler uma por uma estoura os 10 s
+  async function lerLotes(chaves, ler, lote = 25) {
     const out = [];
-    for (const k of await arm.list("nota/" + amb + "/")) { const r = await arm.getJSON(k); if (r) out.push(r); }
+    for (let i = 0; i < chaves.length; i += lote) out.push(...(await Promise.all(chaves.slice(i, i + lote).map(ler))));
     return out;
+  }
+  async function notas(amb) {
+    return (await lerLotes(await arm.list("nota/" + amb + "/"), (k) => arm.getJSON(k))).filter(Boolean);
   }
   // numeros reservados por este sistema que ficaram sem nota (precisam ser inutilizados)
   async function buracos(amb, lista) {
@@ -412,13 +432,11 @@ export function criarServico({ arm, env, sefazBase, caExtra, agora = () => new D
     if (!/^\d{4}-\d{2}$/.test(String(mes))) throw erroUsuario("Mês inválido (AAAA-MM)");
     const arquivos = {};
     const resumo = [];
-    for (const r of await notas(amb)) {
-      if (!r.chave || !String(r.dhEmi || "").startsWith(mes)) continue;
-      if (!["autorizado", "cancelado", "denegado"].includes(r.status)) continue;
-      for (const suf of ["-nfe.xml", "-canc.xml", ...(r.cce || []).map((x) => "-cce" + x.seq + ".xml")]) {
-        const x = await arm.getText("xml/" + amb + "/" + r.chave + suf);
-        if (x) arquivos[r.chave + suf] = strToU8(x);
-      }
+    const doMes = (await notas(amb)).filter((r) => r.chave && String(r.dhEmi || "").startsWith(mes) && ["autorizado", "cancelado", "denegado"].includes(r.status));
+    const nomes = doMes.flatMap((r) => ["-nfe.xml", "-canc.xml", ...(r.cce || []).map((x) => "-cce" + x.seq + ".xml")].map((suf) => r.chave + suf));
+    const textos = await lerLotes(nomes, (n) => arm.getText("xml/" + amb + "/" + n));
+    nomes.forEach((n, i) => { if (textos[i]) arquivos[n] = strToU8(textos[i]); });
+    for (const r of doMes) {
       resumo.push([r.serie, r.numero, r.dhEmi, r.status, r.doc, '"' + String(r.cliente || "").replace(/"/g, "'") + '"', Number(r.valor || 0).toFixed(2).replace(".", ","), r.chave].join(";"));
     }
     for (const k of await arm.list("xml/" + amb + "/inut-")) { const x = await arm.getText(k); if (x) arquivos[k.split("/").pop()] = strToU8(x); }
