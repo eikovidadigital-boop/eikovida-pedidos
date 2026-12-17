@@ -1,6 +1,7 @@
 // Certificado digital A1 (.pfx): leitura, conferencia e cofre cifrado.
-// O .pfx e a senha ficam guardados CIFRADOS (AES-256-GCM). A chave do cofre
-// sai da senha da area fiscal (NFE_CHAVE), que so existe nas variaveis do servidor.
+// O .pfx e a senha ficam guardados CIFRADOS (AES-256-GCM). A chave do cofre sai de
+// NFE_COFRE (so no Netlify, diferente da senha do app). Cofre antigo (v1, pela NFE_CHAVE)
+// ainda abre e e trocado sozinho para v2 quando NFE_COFRE existe.
 import forge from "node-forge";
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
 
@@ -64,21 +65,38 @@ export function resumoCert(c) {
   return { cnpj: c.cnpj, nome: c.nome, validoDe: c.validoDe, validoAte: c.validoAte, diasRestantes: dias, vencido: dias < 0 };
 }
 
-function chaveCofre(segredo) {
-  return scryptSync(String(segredo), "eikovida-cofre-fiscal-v1", 32);
+// Cofre v1 (antigo): chave derivada da senha da area fiscal (NFE_CHAVE), a mesma que o app usa.
+// Cofre v2: chave propria do cofre (NFE_COFRE), que so existe no Netlify e nunca vai ao aparelho.
+// Assim, quem descobrir a senha do app nao consegue abrir o certificado.
+const SAL_V1 = "eikovida-cofre-fiscal-v1";
+function chaveDerivada(segredo, sal) {
+  return scryptSync(String(segredo), sal, 32);
 }
-export function cifrar(obj, segredo) {
+export function versaoCofre(caixa) {
+  return caixa && Number(caixa.v) === 2 ? 2 : 1;
+}
+export function cifrar(obj, segredo, versao = 1) {
   const iv = randomBytes(12);
-  const c = createCipheriv("aes-256-gcm", chaveCofre(segredo), iv);
+  const v2 = versao === 2;
+  const sal = v2 ? randomBytes(16) : null;
+  const c = createCipheriv("aes-256-gcm", chaveDerivada(segredo, v2 ? sal : SAL_V1), iv);
+  if (v2) c.setAAD(Buffer.from("eikovida-cofre-v2"));
   const dados = Buffer.concat([c.update(JSON.stringify(obj), "utf8"), c.final()]);
-  return { v: 1, iv: iv.toString("base64"), tag: c.getAuthTag().toString("base64"), dados: dados.toString("base64") };
+  const caixa = { v: v2 ? 2 : 1, iv: iv.toString("base64"), tag: c.getAuthTag().toString("base64"), dados: dados.toString("base64") };
+  if (v2) caixa.sal = sal.toString("base64");
+  return caixa;
 }
 export function decifrar(caixa, segredo) {
+  const v2 = versaoCofre(caixa) === 2;
   try {
-    const d = createDecipheriv("aes-256-gcm", chaveCofre(segredo), Buffer.from(caixa.iv, "base64"));
+    const sal = v2 ? Buffer.from(caixa.sal, "base64") : SAL_V1;
+    const d = createDecipheriv("aes-256-gcm", chaveDerivada(segredo, sal), Buffer.from(caixa.iv, "base64"));
+    if (v2) d.setAAD(Buffer.from("eikovida-cofre-v2"));
     d.setAuthTag(Buffer.from(caixa.tag, "base64"));
     return JSON.parse(Buffer.concat([d.update(Buffer.from(caixa.dados, "base64")), d.final()]).toString("utf8"));
   } catch (e) {
-    throw new Error("Cofre do certificado não abre (a senha da área fiscal mudou?). Envie o certificado de novo.");
+    throw new Error(v2
+      ? "Cofre do certificado não abre: a chave do cofre (NFE_COFRE) no Netlify mudou ou foi apagada. Volte o valor antigo ou envie o certificado de novo."
+      : "Cofre do certificado não abre (a senha da área fiscal mudou?). Envie o certificado de novo.");
   }
 }

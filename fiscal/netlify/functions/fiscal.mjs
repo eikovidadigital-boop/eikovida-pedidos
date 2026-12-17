@@ -2,7 +2,9 @@
 // Emite NF-e direto na SEFAZ com o certificado A1 da propria empresa — sem intermediario pago.
 //
 // Variaveis no Netlify (Project configuration › Environment variables):
-//   NFE_CHAVE     senha da area fiscal (minimo 16 caracteres). Tambem tranca o cofre do certificado.
+//   NFE_CHAVE     senha da area fiscal (minimo 16 caracteres), a mesma digitada no app.
+//   NFE_COFRE     chave propria do cofre do certificado (minimo 32, diferente da NFE_CHAVE).
+//                 So existe aqui; sem ela o cofre antigo continua trancado pela NFE_CHAVE.
 //   NFE_AMBIENTE  "homologacao" (teste, sem valor fiscal) ou "producao" (libera a producao;
 //                 o botao do app escolhe entre os dois sem novo deploy)
 //   NFE_ORIGENS   (opcional) enderecos do app autorizados, separados por virgula

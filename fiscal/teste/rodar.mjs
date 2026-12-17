@@ -189,6 +189,48 @@ srv.listen(0, async () => {
     await svcP.salvarNumeracao({ ambiente: "producao", serie: 1, proximo: 525 });
     const p2 = await svcP.trocarAmbiente({ ambiente: "producao" });
     ok(p2.ambiente === "producao", "botao vira producao com numeracao informada");
+
+    // cofre do certificado com chave propria (NFE_COFRE), separada da senha do app (NFE_CHAVE)
+    const { decifrar } = await import("../lib/certificado.mjs");
+    const COFRE = "chave-propria-do-cofre-0123456789-abcdefghij";
+    const copiar = async (de) => { const a = armazemMemoria(); for (const k of [...(await de.list("cofre/")), ...(await de.list("config/")), "numeracao"]) { const t = await de.getText(k); if (t) await a.setText(k, t); } return a; };
+    const armC = await copiar(arm);
+    ok(Number((await armC.getJSON("cofre/certificado")).v) === 1, "cofre atual (antigo) trancado pela senha do app");
+    // previa do Netlify (homologacao) com NFE_COFRE: le, mas nao mexe no cofre de producao
+    const svcPrev = criarServico({ arm: armC, env: { ...env, NFE_COFRE: COFRE }, sefazBase: "https://localhost:" + porta, caExtra: [] });
+    const stPrev = await svcPrev.status({});
+    ok(stPrev.certificado && Number((await armC.getJSON("cofre/certificado")).v) === 1 && stPrev.cofre.separado === false, "previa (homologacao) nao troca o cofre de producao");
+    // producao com NFE_COFRE: na primeira leitura o cofre passa para a chave propria
+    const envC = { ...env, NFE_AMBIENTE: "producao", NFE_COFRE: COFRE };
+    const svcC = criarServico({ arm: armC, env: envC, sefazBase: "https://localhost:" + porta, caExtra: [fs.readFileSync(path.join(dirCert, "ca.pem"), "utf8")] });
+    const stC = await svcC.status({});
+    const caixaNova = await armC.getJSON("cofre/certificado");
+    ok(stC.certificado && stC.certificado.cnpj === "12345678000195", "certificado continua abrindo durante a troca");
+    ok(Number(caixaNova.v) === 2 && stC.cofre.separado === true, "cofre passou para a chave propria (v2)");
+    erro = "";
+    try { decifrar(caixaNova, env.NFE_CHAVE); } catch (e) { erro = e.message; }
+    ok(!!erro, "a senha do app NAO abre mais o certificado");
+    ok(!JSON.stringify(caixaNova).includes("senha123"), "cofre novo continua cifrado");
+    await svcC.trocarAmbiente({ ambiente: "homologacao" });
+    const rC = await svcC.emitir({ ref: "ped-Ncofre-1", nota });
+    ok(rC.status === "autorizado", "emite nota normalmente com o cofre novo");
+    // trocar a senha do app nao exige reenviar o certificado
+    const svcC2 = criarServico({ arm: armC, env: { ...envC, NFE_CHAVE: "outra-senha-do-app-987654" }, sefazBase: "https://localhost:" + porta, caExtra: [] });
+    ok((await svcC2.status({})).certificado, "trocar a senha do app nao tranca o certificado");
+    // sem NFE_COFRE depois da troca: mensagem clara
+    const svcSem = criarServico({ arm: armC, env: { ...env, NFE_AMBIENTE: "producao" }, sefazBase: "https://localhost:" + porta, caExtra: [] });
+    const stSem = await svcSem.status({});
+    ok(!stSem.certificado && /NFE_COFRE/.test(stSem.erroCert), "sem NFE_COFRE o aviso diz o que fazer: " + stSem.erroCert);
+    // NFE_COFRE igual a senha do app: nao serve
+    const armI = await copiar(arm);
+    const svcI = criarServico({ arm: armI, env: { ...env, NFE_AMBIENTE: "producao", NFE_COFRE: env.NFE_CHAVE + "-".repeat(0) }, sefazBase: "https://localhost:" + porta, caExtra: [] });
+    const stI = await svcI.status({});
+    ok(Number((await armI.getJSON("cofre/certificado")).v) === 1 && /igual/.test(stI.cofre.aviso), "NFE_COFRE igual a senha do app e recusada");
+    // certificado enviado de novo em producao ja vai para o cofre novo
+    const armN = await copiar(arm);
+    const svcN = criarServico({ arm: armN, env: envC, sefazBase: "https://localhost:" + porta, caExtra: [] });
+    await svcN.salvarCertificado({ pfxBase64: ler("teste.pfx").toString("base64"), senha: "senha123" });
+    ok(Number((await armN.getJSON("cofre/certificado")).v) === 2, "certificado novo ja vai para o cofre com chave propria");
   } catch (e) {
     console.error("ERRO", e);
     process.exitCode = 1;
